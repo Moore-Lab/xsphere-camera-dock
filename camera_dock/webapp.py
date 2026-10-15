@@ -22,7 +22,7 @@ Per-camera endpoints (prefix ``/cam/{name}``):
     POST /auto_exposure
     POST /roi?x=&y=&w=&h=  ·  POST /roi/reset  ·  POST /binning?bx=&by=
     GET  /orientation  ·  POST /orientation?op=cw|ccw|flip_h|flip_v|reset  (or rotate=&mirror=)
-    POST /record/start?max_seconds=&max_frames=  ·  /record/stop  ·  GET /record/status
+    POST /record/start?max_seconds=&max_frames=&quality=  ·  /record/stop  ·  GET /record/status
     POST /timelapse/start?interval=&hours=&dir=&fmt=&scale=raw|view|align
                          &resolution=full|half|quarter
                        ·  /timelapse/stop  ·  GET /timelapse/status
@@ -63,7 +63,7 @@ from .drivers import make_camera
 from .engine import AcquisitionEngine
 from .orientation import Orientation
 from .paths import data_dir, resolve
-from .recorder import HybridRecorder
+from .recorder import DEFAULT_QUALITY, QUALITIES, StreamRecorder, video_extension
 
 STREAM_FPS = 30.0
 JPEG_QUALITY = 80
@@ -248,7 +248,7 @@ class CameraSession:
         self.lock = threading.Lock()
 
         self.rec_state = "idle"                  # idle | recording | encoding
-        self.recorder: Optional[HybridRecorder] = None
+        self.recorder: Optional[StreamRecorder] = None
         self.rec_path = ""
         self.rec_stats: Optional[dict] = None
         self._encode_thread: Optional[threading.Thread] = None
@@ -366,26 +366,18 @@ class CameraSession:
                 self.timelapse = None
             self.engine.set_sink(None)
             if self.rec_state == "recording":
-                # DELIBERATE: teardown does NOT encode. Ctrl+C is an instant kill
-                # so the rig always comes down promptly; encoding a long recording
-                # here would block shutdown for minutes. Finish a recording on
-                # purpose instead — "stop all" in the panel, or "shut down"
-                # (webapp.finalize_recordings), both of which encode first.
-                # Say loudly what is being dropped: silence here is what made this
-                # a data-loss bug the first time round.
+                # Teardown SAVES a running recording. It used to discard it: the
+                # old recorder encoded only after stop, which could take minutes
+                # and would have blocked shutdown. The streaming recorder has
+                # already written the file, so finishing is closing it (well under
+                # a second). Hand-off happens before disconnect, while the camera
+                # can still be asked for the sidecar's ROI and binning; stop_all
+                # waits for it in its second pass.
                 rec = self.recorder
                 n = rec.captured if rec is not None else 0
-                self.rec_state = "idle"
-                self.recorder = None
-                print(f"[{self.name}] ABORTED recording on shutdown — {n} captured "
-                      f"frame(s) discarded, no file written "
-                      f"({os.path.basename(self.rec_path or '?')})", flush=True)
-                spill = getattr(rec, "_spill_path", None)
-                if spill and os.path.exists(spill):
-                    # Raw frames are still on disk; stop_and_encode (which would
-                    # have removed it) never ran. Name it rather than leaving a
-                    # multi-GB orphan nobody knows about.
-                    print(f"[{self.name}] raw spill left at {spill}", flush=True)
+                path = self._begin_encode_locked()
+                print(f"[{self.name}] recording saved on shutdown ({n} frames): "
+                      f"{os.path.basename(path or '?')}", flush=True)
             # engine.stop() returns False when the producer is still inside an
             # SDK call. Closing the camera under it is a segfault, and with a
             # shared SDK it would take the other cameras with it. Leave the
@@ -563,7 +555,16 @@ class CameraSession:
         return out
 
     # --- recording -----------------------------------------------------------
-    def record_start(self, max_seconds: float = 0.0, max_frames: int = 0) -> dict:
+    def record_start(self, max_seconds: float = 0.0, max_frames: int = 0,
+                     quality: str = DEFAULT_QUALITY) -> dict:
+        """Start a streaming recording (encoded as it is captured; recorder.py).
+
+        Raises ValueError for an unknown quality, RuntimeError when it cannot
+        record at all (no ffmpeg, disk nearly full).
+        """
+        if quality not in QUALITIES:
+            raise ValueError(f"unknown quality '{quality}' (choose from "
+                             f"{', '.join(QUALITIES)})")
         with self.lock:
             if not self.ok:
                 raise _Conflict("camera not connected")
@@ -571,8 +572,16 @@ class CameraSession:
                 raise _Conflict(f"recorder is {self.rec_state}")
             rec_dir = data_dir("recordings")
             path = os.path.join(rec_dir, datetime.now().strftime(
-                f"{_slug(self.camera.device_info)}_%Y%m%d_%H%M%S_%f.avi"))
-            rec = HybridRecorder(clock=imaging.eastern_now,
+                f"{_slug(self.camera.device_info)}_%Y%m%d_%H%M%S_%f")
+                + video_extension(quality))
+            # The container's frame rate is fixed when the file opens, so it is
+            # the rate measured now; the sidecar keeps every frame's real time.
+            try:
+                fps = self.engine.acquisition_fps or (self.camera.get("fps").value or 30.0)
+            except Exception:
+                fps = 30.0
+            rec = StreamRecorder(path, float(fps or 30.0), self.to8, quality=quality,
+                                 stamp=imaging.draw_timestamp, clock=imaging.eastern_now,
                                  max_seconds=max_seconds, max_frames=max_frames)
             try:
                 self.recorder = rec
@@ -583,9 +592,12 @@ class CameraSession:
             except Exception:
                 self.engine.set_sink(None)
                 self.recorder, self.rec_state = None, "idle"
+                rec.stop_and_encode()                 # no frames: just ends its thread
                 raise
-            self._start_limit_watchdog(rec)           # server finalizes at the limit
-            return {"rec_state": "recording", "path": path}
+            # Always watched: besides the limits, a recording ends itself when the
+            # disk runs low or the encoder dies, and the server must finalize it.
+            self._start_limit_watchdog(rec)
+            return {"rec_state": "recording", "path": path, "quality": quality}
 
     def record_stop(self) -> dict:
         with self.lock:
@@ -651,21 +663,18 @@ class CameraSession:
         t.start()
         return path
 
-    def _start_limit_watchdog(self, rec: HybridRecorder) -> None:
-        """Finalize a limited recording without needing a browser.
+    def _start_limit_watchdog(self, rec: StreamRecorder) -> None:
+        """Finalize a recording that ended itself, without needing a browser.
 
-        max_seconds/max_frames make the recorder stop *accepting* frames and
-        raise ``limit_reached``; something must still call stop. That used to be
-        the camera page's poll (cam.js), so a limited recording only finalized
-        while its tab happened to be open — and the DAQ panel mounts camera
-        panes lazily, so switching tabs or reloading stranded the recording in
-        `recording` forever, holding RAM and an un-encoded spill file. The
-        server owns it now; the browser call is harmless redundancy (it 409s
-        once the state is `encoding`).
+        The recorder stops *accepting* frames and raises ``limit_reached`` at
+        max_seconds/max_frames, when the disk runs low, or when its encoder
+        dies (``stop_reason`` says which); something must still call stop. That
+        used to be the camera page's poll (cam.js), so such a recording only
+        finalized while its tab happened to be open — and the DAQ panel mounts
+        camera panes lazily, so switching tabs or reloading stranded it in
+        `recording` forever. The server owns it now; the browser call is
+        harmless redundancy (it 409s once the state is `encoding`).
         """
-        if not (rec.max_frames or rec.max_seconds):
-            return                                # unlimited: nothing to wait for
-
         def watch() -> None:
             while True:
                 sleep(0.2)
@@ -681,7 +690,7 @@ class CameraSession:
         threading.Thread(target=watch, name=f"rec-limit-{self.name}",
                          daemon=True).start()
 
-    def _encode_worker(self, rec: HybridRecorder, path: str, fps: float,
+    def _encode_worker(self, rec: StreamRecorder, path: str, fps: float,
                        cam_info: dict, extra: dict) -> None:
         try:
             stats = rec.stop_and_encode(path, fps, self.to8,
@@ -701,7 +710,8 @@ class CameraSession:
             if self.rec_state == "recording" and rec is not None:
                 d.update({"captured": rec.captured,
                           "elapsed_s": round(rec.elapsed_s, 1),
-                          "limit_reached": rec.limit_reached})
+                          "limit_reached": rec.limit_reached,
+                          **rec.status()})   # encoded / behind_s / dropped / bytes / disk
             if self.rec_stats is not None:
                 d["stats"] = self.rec_stats
             return d
@@ -802,14 +812,14 @@ def start_all(sessions: dict) -> None:
 
 
 def finalize_recordings(sessions: dict, timeout: float = 600.0) -> list:
-    """Stop and ENCODE every running recording. The graceful path.
+    """Stop and finish every running recording, keeping the cameras open.
 
-    Teardown itself is an instant kill that discards captured frames (see
-    ``_stop_locked``), so anything that wants files on disk must come through
-    here first: the panel's "stop all" and "shut down" controls, or a deliberate
-    per-camera stop. Two passes for the same reason ``stop_all`` uses two — every
-    camera must stop capturing before any encode is waited on, or the clips stop
-    being co-terminal and cameras 2..N keep spilling through camera 1's encode.
+    The panel's "stop all" and "shut down" controls come through here. Teardown
+    (``stop_all``) now saves a running recording too, since the streaming
+    recorder only has to close its file; this is the path that leaves the
+    cameras running. Two passes for the same reason ``stop_all`` uses two — every
+    camera must stop capturing before any finish is waited on, or the clips stop
+    being co-terminal.
 
     Never raises. Returns the names of the cameras that were finalized.
     """
@@ -834,10 +844,10 @@ def finalize_recordings(sessions: dict, timeout: float = 600.0) -> list:
 def stop_all(sessions: dict) -> None:
     """Stop every session; one bad disconnect never skips the rest.
 
-    Fast: teardown does not encode, so this returns promptly even mid-recording
-    (those frames are discarded — see ``_stop_locked``). Still two passes,
-    because an encode started deliberately *before* shutdown may be in flight,
-    and waiting on it must not leave the other cameras capturing meanwhile.
+    Fast even mid-recording: a running recording is saved, not discarded, and
+    finishing a streamed file is only closing it (see ``_stop_locked``). Two
+    passes — every camera stops acquiring first, then the files are waited on —
+    so no camera keeps capturing while another's file closes.
     """
     for s in sessions.values():
         try:
@@ -1054,11 +1064,16 @@ def create_app(sessions: dict, *, manage_lifecycle: bool = True):
 
     # --- recording ---
     @app.post("/cam/{name}/record/start")
-    def record_start(name: str, max_seconds: float = 0.0, max_frames: int = 0):
+    def record_start(name: str, max_seconds: float = 0.0, max_frames: int = 0,
+                     quality: str = DEFAULT_QUALITY):
         try:
-            return sess(name).record_start(max_seconds, max_frames)
+            return sess(name).record_start(max_seconds, max_frames, quality)
         except _Conflict as exc:
             raise HTTPException(409, str(exc))
+        except ValueError as exc:                 # unknown quality
+            raise HTTPException(422, str(exc))
+        except RuntimeError as exc:               # no ffmpeg / disk nearly full
+            raise HTTPException(503, str(exc))
 
     @app.post("/cam/{name}/record/stop")
     def record_stop(name: str):

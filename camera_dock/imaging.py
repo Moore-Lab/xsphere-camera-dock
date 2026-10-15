@@ -115,8 +115,11 @@ def format_timestamp(dt: datetime) -> str:
 def draw_timestamp(bgr: np.ndarray, dt: datetime, *, scale: float | None = None) -> np.ndarray:
     """Burn a New-Haven timestamp into the bottom-right of a BGR image (mutates it).
 
-    Used both for the live preview and, at encode time, for each recorded frame —
+    Used both for the live preview and, as frames are recorded, for each one —
     so the date/time is permanently in the movie. Font scales with frame width.
+    Also takes a single-channel uint8 frame (the recorder's), drawn in white.
+    Only the box under the text is dimmed: blending a copy of the whole frame
+    cost a full-frame copy per frame, per camera, on the recording path.
     """
     text = format_timestamp(dt)
     h, w = bgr.shape[:2]
@@ -126,11 +129,11 @@ def draw_timestamp(bgr: np.ndarray, dt: datetime, *, scale: float | None = None)
     pad = 6
     x = max(0, w - tw - 2 * pad)
     y = h - pad
-    backdrop = bgr.copy()
-    cv2.rectangle(backdrop, (x, y - tht - base - pad), (w, h), (0, 0, 0), -1)
-    cv2.addWeighted(backdrop, 0.5, bgr, 0.5, 0, bgr)
+    box = bgr[max(0, y - tht - base - pad):h, x:w]
+    np.right_shift(box, 1, out=box)            # 50 % toward black, as before
+    color = (0, 255, 0) if bgr.ndim == 3 else 255
     cv2.putText(bgr, text, (x + pad, y - base), cv2.FONT_HERSHEY_SIMPLEX, fs,
-                (0, 255, 0), th, cv2.LINE_AA)
+                color, th, cv2.LINE_AA)
     return bgr
 
 

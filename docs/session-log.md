@@ -13,6 +13,40 @@ See the [README](../README.md) for this repo's roadmap.
 
 ---
 
+## 2026-10-15 — Recording encodes in real time; long takes no longer fill the disk
+
+**Context.** The owner found recording unusable: a ~20 min take would bring the computer down.
+Cause: `HybridRecorder` buffered raw frames (2 GB RAM per camera, then a raw spill file) and
+encoded only after stop, single-threaded, to 3-channel FFV1. A Zelux at 35 fps is ~109 MB/s raw,
+so three cameras spill ~400 GB in 20 min against ~107 GB free on C:, and the encode afterwards
+runs about as long as the take.
+
+- **New `recorder.StreamRecorder`** replaces it: the acquisition sink only enqueues (bounded,
+  non-blocking); an encoder thread pipes 8-bit gray frames to an `ffmpeg` subprocess, so the file
+  grows as you record and stopping takes 0.03–0.2 s. Quality per recording (`?quality=`, a selector
+  on the camera page, remembered per browser): `high` (H.264 CRF 18, default), `standard` (CRF 23),
+  `compact` (CRF 28) → fragmented MP4; `lossless` (FFV1) → AVI.
+- **Measured first** (real full-frame Zelux frames from `warmup_8-8-2026`): per camera at 35 fps
+  high 46 / standard 20 / compact 3.7 / lossless 127 GB/h; every preset ≥10× real time per stream.
+  All four rig cameras at once (3 Zelux @ 35, DCx @ 30): kept up with ~8 % added CPU on top of the
+  running panel. 6-minute soak at rig rates through `StreamRecorder`: memory flat at ~230 MB, zero
+  backlog, zero drops. Small timelapse stills had suggested 5× better numbers than real frames —
+  sensor noise is what costs bits, so benchmark on full-resolution captures.
+- **Safety:** a full queue drops and counts (never blocks capture), sidecars cover only frames in
+  the file, the take ends itself below 5 GB free (refused at start too) or if ffmpeg dies, with a
+  `stop_reason` in the status and sidecar. Teardown (`stop_all`, Ctrl+C) now **saves** a running
+  recording instead of discarding it.
+- **Consumers checked:** cv2 (droplab) reads the fragmented MP4 with the exact frame count and
+  frame-exact seeks; Chrome plays and seeks it from a blob URL, so offline measure can now open
+  recordings (it could not decode FFV1). Sidecar fields readers use are unchanged.
+- `imaging.draw_timestamp` takes gray frames and dims only the box under the text (it used to copy
+  and blend the whole frame), which also trims the live preview.
+- `tests/test_recorder.py` (13; needs ffmpeg): every quality round-trips frame-aligned, lossless is
+  exact, odd sizes pad, drops are counted and non-blocking, limits, disk refusal, encoder death,
+  teardown saves. Full suite 121 passed.
+- Requires ffmpeg (here: winget `Gyan.FFmpeg` 9.0). Frames stay 8-bit as before; the Zelux's
+  10-bit depth is not preserved (FFV1 could carry gray16 if that is ever needed).
+
 ## 2026-10-14 — IDS uEye / Thorlabs DCx camera joins the dock (`ids`, `dcc`)
 
 **Context.** An older Thorlabs DCx camera (C1285R12M, s/n 4103060588; IDS uEye hardware behind

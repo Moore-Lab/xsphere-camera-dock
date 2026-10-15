@@ -528,16 +528,30 @@ function setRecUI(state) {
   recState = state;
   const b = $("rec");
   b.textContent = state === "recording" ? "■ stop" :
-                  state === "encoding" ? "encoding…" : "● record";
+                  state === "encoding" ? "finishing…" : "● record";
   b.classList.toggle("on", state === "recording");
   b.disabled = state === "encoding";
+  $("rec-quality").disabled = state !== "idle";
+  if (state === "idle") $("rec-enc").textContent = "";
   paintOrientation();
+}
+// The quality choice is a per-viewer convenience: remembered, never required.
+try {
+  const q = localStorage.getItem("dock.recQuality");
+  if (q && [...$("rec-quality").options].some(o => o.value === q)) $("rec-quality").value = q;
+} catch (e) { }
+$("rec-quality").onchange = () => {
+  try { localStorage.setItem("dock.recQuality", $("rec-quality").value); } catch (e) { }
+};
+function fmtBytes(n) {
+  return n >= 1e9 ? (n / 1e9).toFixed(2) + " GB" : (n / 1e6).toFixed(0) + " MB";
 }
 $("rec").onclick = async () => {
   if (recState === "idle") {
     const sec = parseFloat($("rec-sec").value) || 0;
     const fr = parseInt($("rec-frames").value, 10) || 0;
-    const { ok, j } = await post(`/record/start?max_seconds=${sec}&max_frames=${fr}`);
+    const q = encodeURIComponent($("rec-quality").value);
+    const { ok, j } = await post(`/record/start?max_seconds=${sec}&max_frames=${fr}&quality=${q}`);
     if (!ok) { toast(`record: ${j.detail}`); return; }
     setRecUI("recording");
     stat(`recording → ${j.path}`);
@@ -554,15 +568,28 @@ async function pollRecord() {
     if (j.rec_state !== recState) setRecUI(j.rec_state);
     if (j.rec_state === "recording") {
       $("rec-info").textContent = `${j.captured} frames · ${j.elapsed_s}s` +
-        (j.limit_reached ? " · limit reached" : "");
+        (j.limit_reached ? ` · ${j.stop_reason || "limit reached"}` : "");
+      // Encoding happens live, so say whether it is keeping up.
+      const behind = j.behind_s || 0;
+      $("rec-enc").textContent = `encoded ${j.encoded} · ${fmtBytes(j.bytes || 0)}` +
+        (behind >= 0.5 ? ` · encoder ${behind.toFixed(1)} s behind` : " · keeping up") +
+        (j.dropped ? ` · DROPPED ${j.dropped}` : "") +
+        (j.disk_free_gb != null ? ` · ${j.disk_free_gb} GB free` : "") +
+        (j.error ? ` · ${j.error}` : "");
+      $("rec-enc").style.color = (j.dropped || j.error) ? "#e66" : "";
       if (j.limit_reached) { await post("/record/stop"); setRecUI("encoding"); }
     } else if (j.rec_state === "encoding") {
-      $("rec-info").textContent = "encoding…";
-    } else if (j.stats && j.stats.path && $("rec-info").textContent) {
+      $("rec-info").textContent = "finishing…";
+    } else if (j.stats && $("rec-info").textContent) {
       const s = j.stats;
       $("rec-info").textContent = "";
-      stat(`saved ${s.path} (${s.encoded} frames @ ${s.capture_fps} fps, ` +
-           `dropped ${s.dropped}${s.sidecar ? ", sidecars ok" : ""})`);
+      if (s.path) {
+        stat(`saved ${s.path} (${s.encoded} frames @ ${s.capture_fps} fps, ` +
+             `${fmtBytes(s.bytes || 0)}, dropped ${s.dropped}` +
+             `${s.stop_reason ? ", " + s.stop_reason : ""}${s.sidecar ? ", sidecars ok" : ""})`);
+      } else {
+        toast(`recording failed: ${s.error || "no frames were written"}`);
+      }
     }
   } catch (e) { }
   setTimeout(pollRecord, 1000);

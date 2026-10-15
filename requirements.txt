@@ -1,6 +1,8 @@
 # Dock-level dependencies. Per-camera SDKs live in each submodule's requirements.txt.
 numpy
 opencv-python          # acquisition engine, recorder, preview GUI, imaging helpers
+# ffmpeg (a program, not a pip package): recordings are encoded through it in real
+# time. Windows: winget install Gyan.FFmpeg (or set XSPHERE_FFMPEG to ffmpeg.exe).
 tzdata                 # IANA tz database for zoneinfo (New Haven timestamps on Windows)
 # Web app / streaming layer (camera_dock.webapp — MJPEG camera stream)
 fastapi

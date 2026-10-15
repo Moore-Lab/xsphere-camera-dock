@@ -89,6 +89,17 @@ if (window.parent !== window) document.documentElement.classList.add("embedded")
       limit <input id="rec-sec" type="text" style="width:48px" placeholder="s"> s /
       <input id="rec-frames" type="text" style="width:64px" placeholder="frames"> frames
       <span class="small">(blank = unlimited)</span>
+      <div style="margin-top:5px">
+        quality
+        <!-- size: one full-frame Zelux at 35 fps; darker/smaller frames are far smaller -->
+        <select id="rec-quality">
+          <option value="high">high · H.264 · ~46 GB/h</option>
+          <option value="standard">standard · H.264 · ~20 GB/h</option>
+          <option value="compact">compact · H.264 · ~4 GB/h</option>
+          <option value="lossless">lossless · FFV1 · ~127 GB/h</option>
+        </select>
+      </div>
+      <div class="small" id="rec-enc"></div>
       <div style="margin-top:5px"><button id="rec" class="rec">&#9679; record</button></div>
     </div>
     <div class="row" id="tl-row">

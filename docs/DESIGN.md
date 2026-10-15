@@ -15,7 +15,7 @@ camera_dock/
     __init__.py  make_camera(token) registry ("zelux", "zelux:SERIAL", ...) — NEVER raises
     zelux.py     Thorlabs Zelux CS165MU driver (TSI SDK), rebuilt in-repo
   engine.py      AcquisitionEngine — producer thread, latest-Frame slot, per-frame sink
-  recorder.py    HybridRecorder — RAM→spill→encode + metadata sidecars + frame/duration limits
+  recorder.py    StreamRecorder — encodes while recording (ffmpeg), sidecars, limits, disk guard
   metadata.py    sidecar writing (adopted from reference/video_metadata.py, never raises)
   imaging.py     histogram / auto-expose / timestamp burn / snapshots (carried forward)
   presets.py     capture/apply/save/load (carried forward; DATA_ROOT-anchored)
@@ -327,20 +327,46 @@ New/changed:
   disconnected. Optional frame/duration limits: the recorder just stops *accepting* at the limit
   and flags `limit_reached`; a per-recording watchdog thread sees it and calls stop — no
   cross-thread finalization from the hot path, and **no dependence on an open browser**.
-- **Two shutdown modes, deliberately.** `stop_all` (what Ctrl+C and lifespan shutdown run) is an
-  **instant kill**: it detaches the sink, *discards* a running recording's frames with a loud
-  `ABORTED` line naming the frame count and any orphaned spill file, and releases the cameras —
-  ~0.1 s regardless of how long the recording was. Encoding there would block the rig from coming
-  down for minutes. `finalize_recordings(sessions)` is the **graceful** path: stop + encode every
-  running recording, then wait. It is what the panel's *stop all* and *shut down* controls call
-  (`POST /shutdown`), and the only path that produces files at shutdown. An encode already in
-  flight when Ctrl+C arrives still completes — the thread is non-daemon on purpose, since killing
-  it mid-write would leave a corrupt video.
+- **Streaming recorder (2026-10-15, `recorder.StreamRecorder`).** The original HybridRecorder
+  buffered raw frames (2 GB RAM, then a raw spill file) and encoded only after stop, single-
+  threaded, to 3-channel FFV1. A Zelux at 35 fps is ~109 MB/s raw: a 20-minute three-camera take
+  meant ~400 GB of spill against ~107 GB free, so the disk filled before the encode began. Now the
+  acquisition sink only enqueues (non-blocking; a bounded ~3 s queue), and an encoder thread
+  converts to 8-bit, burns the timestamp, and pipes gray frames to an `ffmpeg` subprocess
+  (below-normal priority, no console so Ctrl+C reaches the panel, not the encoder). Finishing is
+  draining that short queue and closing ffmpeg: ~0.03–0.2 s for any length of take.
+  Quality presets (`QUALITIES`, chosen per recording, `?quality=`): `high` = libx264 ultrafast
+  CRF 18, `standard` CRF 23, `compact` CRF 28 → fragmented MP4 (a frame-exact seekable file for
+  cv2/droplab, plays and seeks in the browser so offline measure can open it, and a crash leaves
+  it readable up to the last 2 s fragment); `lossless` = FFV1 gray → AVI. Measured on real
+  full-frame Zelux frames: high 46 / standard 20 / compact 3.7 / lossless 127 GB/h per camera at
+  35 fps (PSNR 38 / 34 / 30.5 dB / exact), each 10–17× faster than real time per stream; the whole
+  rig (3 Zelux @ 35 + DCx @ 30) at `high` added ~8 % CPU, and a 6-minute rig-rate soak held
+  memory flat (~230 MB) with zero backlog and zero drops. QuickSync (`h264_qsv`) works on this
+  machine too but was not worth it: a 0.55 s start-up stall, little CPU to save.
+  Load-bearing details: a full queue *drops and counts* (drop times go in the sidecar) and never
+  blocks capture; metadata is appended only for queued frames, so sidecars stay frame-for-frame
+  aligned with the file (on an encoder failure they are truncated to the frames written). The
+  container fps is the engine-measured rate *at start* (the file opens then); the sidecar keeps
+  every frame's real time. Odd frame sizes are padded to even for yuv420p; sidecar width/height
+  stay the camera's. A recording ends itself through `limit_reached` + `stop_reason` — limits,
+  free disk under 5 GB (also refused at start), or encoder death — and the per-recording watchdog
+  (now always started) finalizes it. `stop_and_encode(...)` keeps its old signature so the
+  session hand-off (`_begin_encode_locked` / `_encode_worker`) is unchanged. ffmpeg is found via
+  `XSPHERE_FFMPEG`, PATH, or a winget `Gyan.FFmpeg` install; without it recording refuses (503).
+- **Shutdown saves a running recording.** `stop_all` (Ctrl+C, lifespan shutdown) used to
+  *discard* a running recording (an `ABORTED` line), because encoding there would have blocked
+  shutdown for minutes. With streaming there is nothing left to encode, so teardown hands the
+  recording to the normal finish path before disconnecting (still well under a second) and
+  `stop_all`'s second pass waits for it. `finalize_recordings(sessions)` remains the path that
+  finishes every recording while keeping the cameras running: the panel's *stop all* and
+  *shut down* controls (`POST /shutdown`). The finish thread is non-daemon so a file is never
+  left half-closed.
   Sidecars (best-effort, never raise): `<stem>_timestamps.npy` (sw monotonic, float64),
   `<stem>_hwclock.npz` (hw_count int64, hw_timestamp_ns **float64 with NaN** for missing — the
   Zelux may return None on every frame), `<stem>.json` (metadata.py: sw/hw measured fps, genuine
-  drops from hw-counter gaps when available). Container fps = engine-measured rate; encode BGR
-  (the tested path). `Cache-Control: no-store` on /stream and /snapshot.
+  drops from hw-counter gaps when available, plus `quality`, `codec`, `encoder_dropped`,
+  `stop_reason`). `Cache-Control: no-store` on /stream and /snapshot.
 - **Status line** per camera: model, serial, image size, acq fps (engine-measured), saturation %,
   REC state — all from session/engine caches, no driver calls.
 

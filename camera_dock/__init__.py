@@ -9,7 +9,7 @@ web server is ``camera_dock.webapp``; the parent DAQ mounts it.
 
 from .base import CameraDriver, CameraBase, ControlSpec, ControlValue, Frame, FrameMeta
 from .engine import AcquisitionEngine
-from .recorder import HybridRecorder
+from .recorder import StreamRecorder
 
 __all__ = ["CameraDriver", "CameraBase", "ControlSpec", "ControlValue", "Frame",
-           "FrameMeta", "AcquisitionEngine", "HybridRecorder"]
+           "FrameMeta", "AcquisitionEngine", "StreamRecorder"]
