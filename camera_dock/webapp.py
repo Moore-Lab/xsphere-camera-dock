@@ -13,9 +13,10 @@ Run it::
 
 Per-camera endpoints (prefix ``/cam/{name}``):
 
-    GET  /stream?e=&hist=      MJPEG (multipart/x-mixed-replace)
+    GET  /stream?e=&hist=&w=   MJPEG (multipart/x-mixed-replace); w = max width
+                               in px, shrinks the picture before encoding (display only)
     GET  /snapshot             current frame as JPEG
-    POST /snapshot/save?fmt=tiff|png|npy
+    POST /snapshot/save?fmt=tiff|png|npy&scale=raw|view|align  (default align; npy raw)
     GET  /info                 identity, sizes, measured fps, ROI, states
     GET  /capabilities         ControlSpec document + geometry + values
     POST /control/{ctl}?value=&normalized=     the generic funnel
@@ -24,7 +25,7 @@ Per-camera endpoints (prefix ``/cam/{name}``):
     GET  /orientation  ·  POST /orientation?op=cw|ccw|flip_h|flip_v|reset  (or rotate=&mirror=)
     POST /record/start?max_seconds=&max_frames=&quality=  ·  /record/stop  ·  GET /record/status
     POST /timelapse/start?interval=&hours=&dir=&fmt=&scale=raw|view|align
-                         &resolution=full|half|quarter
+                         &resolution=full|half|quarter  (scale default as for snapshots)
                        ·  /timelapse/stop  ·  GET /timelapse/status
     GET  /presets  ·  POST /presets/save?preset=  ·  POST /presets/load?preset=
     GET  /calibration  ·  POST /calibration/save?name=&um_per_px=&label=&notes=
@@ -67,6 +68,7 @@ from .recorder import DEFAULT_QUALITY, QUALITIES, StreamRecorder, video_extensio
 
 STREAM_FPS = 30.0
 JPEG_QUALITY = 80
+MIN_STREAM_WIDTH = 160        # narrowest a downscaled stream (?w=) may be
 _STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
 
@@ -82,6 +84,19 @@ def _to_8bit(bit_depth: int):
 # range, so every viewer renders it far darker than the live stream — same
 # photons, same exposure and gain, different scaling.
 SNAPSHOT_SCALES = ("raw", "view", "align")
+
+
+def _default_scale(fmt: str) -> str:
+    """Scaling for a caller that does not choose one.
+
+    Image files default to ``align``: they look like the live stream in any
+    viewer and keep every bit (``>> 6`` gives the Zelux's sensor counts back).
+    This used to be ``raw``, and stills from every path without its own
+    selector — the camera page, the panel dashboard's snapshot button — came
+    out ~64x darker than what the operator was looking at. ``npy`` is read by
+    code, not viewed, so it keeps the sensor's own values.
+    """
+    return "raw" if (fmt or "").lower() == "npy" else "align"
 
 # Saved-still resolution. A monitoring timelapse does not need sensor
 # resolution, and the file size is what decides whether a week-long run fits:
@@ -393,8 +408,11 @@ class CameraSession:
             self.ok = False
 
     # --- render path (no driver calls — session caches only) ----------------
-    def render(self, frame: Frame, *, status: bool, hist: bool = False) -> np.ndarray:
+    def render(self, frame: Frame, *, status: bool, hist: bool = False,
+               max_width: int = 0) -> np.ndarray:
         data = frame.data
+        if 0 < max_width < data.shape[1]:
+            return self._render_small(frame, max_width, status=status, hist=hist)
         bgr = cv2.cvtColor(self.to8(data), cv2.COLOR_GRAY2BGR)
         if status:
             exp = self.status_exposure_us
@@ -418,8 +436,62 @@ class CameraSession:
         imaging.draw_timestamp(bgr, imaging.eastern_now())
         return bgr
 
-    def encode(self, frame: Frame, *, status: bool, hist: bool = False) -> bytes:
-        ok, jpg = cv2.imencode(".jpg", self.render(frame, status=status, hist=hist),
+    def _render_small(self, frame: Frame, max_width: int, *, status: bool,
+                      hist: bool) -> np.ndarray:
+        """``render`` for a viewer that shows the frame smaller than the sensor
+        (a dashboard tile). Display only: recordings and timelapses never come
+        through here.
+
+        The frame shrinks FIRST (INTER_AREA on the native values, as
+        ``_resize_frame``), so the colour conversion, overlays and JPEG all run
+        on the small image: a 480 px frame is a ninth of the work. Overlays are
+        then drawn at the full frame's pixel sizes — drawn on the full frame and
+        shrunk with it they come out a third of their size, too small to read.
+        Saturation and the histogram still come from the native frame; averaging
+        would hide the few clipped pixels the saturation readout exists for.
+        """
+        data = frame.data
+        h, w = data.shape[:2]
+        size = (max_width, max(1, round(h * max_width / w)))
+        small = cv2.resize(data, size, interpolation=cv2.INTER_AREA)
+        bgr = cv2.cvtColor(self.to8(small), cv2.COLOR_GRAY2BGR)
+        bw = bgr.shape[1]
+        if status:
+            exp = self.status_exposure_us
+            sat = imaging.saturation_fraction(data, self._sat_max)
+            txt = f"acq {self.engine.acquisition_fps:5.1f} fps"
+            if exp is not None:
+                txt += f"   exp {exp/1000.0:.2f} ms"
+            if sat > 0.001:
+                txt += f"   sat {sat*100:.1f}%"
+            # A narrow frame shrinks the line to fit rather than cutting it off.
+            fs = 0.55
+            tw = cv2.getTextSize(txt, cv2.FONT_HERSHEY_SIMPLEX, fs, 1)[0][0]
+            if tw > bw - 20:
+                fs *= (bw - 20) / tw
+                tw = bw - 20
+            cv2.putText(bgr, txt, (10, 22), cv2.FONT_HERSHEY_SIMPLEX, fs,
+                        (0, 255, 0), 1, cv2.LINE_AA)
+            state = self.rec_state
+            if state != "idle":
+                rec = self.recorder
+                label = (f"REC {rec.captured}" if state == "recording" and rec is not None
+                         else "ENCODING")
+                lw = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 2)[0][0]
+                x, y = bw - 10 - lw, 22
+                if x < 10 + tw + 12:          # no room beside the status line
+                    x, y = max(10, x), 48
+                cv2.putText(bgr, label, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.7,
+                            (0, 0, 255), 2, cv2.LINE_AA)
+        if hist:
+            imaging.histogram_overlay(bgr, self.to8(data))
+        imaging.draw_timestamp(bgr, imaging.eastern_now())
+        return bgr
+
+    def encode(self, frame: Frame, *, status: bool, hist: bool = False,
+               max_width: int = 0) -> bytes:
+        ok, jpg = cv2.imencode(".jpg", self.render(frame, status=status, hist=hist,
+                                                   max_width=max_width),
                                [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
         return jpg.tobytes() if ok else b""
 
@@ -718,7 +790,7 @@ class CameraSession:
 
     # --- timelapse -----------------------------------------------------------
     def timelapse_start(self, interval_s: float, hours: float,
-                        directory: str, fmt: str, scale: str = "raw",
+                        directory: str, fmt: str, scale: str = "",
                         resolution: str = "full") -> dict:
         with self.lock:
             if not self.ok:
@@ -736,7 +808,7 @@ class CameraSession:
             fmt = (fmt or "tiff").lower()
             if fmt not in imaging.SNAPSHOT_FORMATS:
                 raise ValueError(f"format must be one of {', '.join(imaging.SNAPSHOT_FORMATS)}")
-            scale = (scale or "raw").lower()
+            scale = (scale or _default_scale(fmt)).lower()
             if scale not in SNAPSHOT_SCALES:
                 raise ValueError(f"scale must be one of {', '.join(SNAPSHOT_SCALES)}")
             resolution = (resolution or "full").lower()
@@ -930,7 +1002,12 @@ def create_app(sessions: dict, *, manage_lifecycle: bool = True):
 
     # --- stream / snapshot ---
     @app.get("/cam/{name}/stream")
-    def stream(name: str, e: int = 0, hist: int = 0):
+    def stream(name: str, e: int = 0, hist: int = 0, w: int = 0):
+        # w = the widest the viewer will show it, in device pixels: a frame wider
+        # than that is shrunk before encoding (CameraSession._render_small). 0 or
+        # anything at least the frame's width is the full frame, byte for byte.
+        # Floored so the overlays always have room to draw.
+        width = max(w, MIN_STREAM_WIDTH) if w > 0 else 0
         s = sess(name)
 
         async def mjpeg():
@@ -939,7 +1016,7 @@ def create_app(sessions: dict, *, manage_lifecycle: bool = True):
                 frame = s.fresh_frame()
                 if frame is not None:
                     jpg = await asyncio.to_thread(s.encode, frame, status=True,
-                                                  hist=bool(hist))
+                                                  hist=bool(hist), max_width=width)
                     if jpg:
                         yield (b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
                                + str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n")
@@ -959,14 +1036,18 @@ def create_app(sessions: dict, *, manage_lifecycle: bool = True):
                         headers={"Cache-Control": "no-store"})
 
     @app.post("/cam/{name}/snapshot/save")
-    def snapshot_save(name: str, fmt: str = "tiff"):
+    def snapshot_save(name: str, fmt: str = "tiff", scale: str = ""):
         s = sess(name)
+        scale = (scale or _default_scale(fmt)).lower()
+        if scale not in SNAPSHOT_SCALES:
+            raise HTTPException(422, f"scale must be one of {', '.join(SNAPSHOT_SCALES)}")
         frame = s.fresh_frame()
         if frame is None:
             raise HTTPException(503, "no frame yet")
         base = datetime.now().strftime(f"{_slug(s.camera.device_info)}_%Y%m%d_%H%M%S_%f")
+        data = _scale_frame(frame.data, scale, s.to8, s.bit_depth)
         return {"path": imaging.save_snapshot(
-            frame.data, os.path.join(data_dir("captures"), base), fmt)}
+            data, os.path.join(data_dir("captures"), base), fmt), "scale": scale}
 
     # --- info / capabilities / controls ---
     @app.get("/cam/{name}/info")
@@ -1089,7 +1170,7 @@ def create_app(sessions: dict, *, manage_lifecycle: bool = True):
     # --- timelapse ---
     @app.post("/cam/{name}/timelapse/start")
     def timelapse_start(name: str, interval: float = 30.0, hours: float = 0.0,
-                        dir: str = "", fmt: str = "tiff", scale: str = "raw",
+                        dir: str = "", fmt: str = "tiff", scale: str = "",
                         resolution: str = "full"):
         s = sess(name)
         try:

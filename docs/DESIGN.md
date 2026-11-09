@@ -179,7 +179,12 @@ Lifecycle: `connect()` / `disconnect()` / `is_connected` / `device_info` / `bit_
   `Range(0,0)` — there is no exception to catch).
 - Exposure: integer µs (`c_longlong`); all int controls cast `int(round(v))` before the write.
 - 10-bit data in the LOW bits of uint16; display shift by `bit_depth − 8` (absolute levels — never
-  per-frame MINMAX). Snapshots stay 16-bit.
+  per-frame MINMAX). Saved stills (snapshots, timelapse) take `scale=raw|view|align`
+  (`webapp._scale_frame`). Unspecified, image formats get `align` — the 10 bits shifted to the top
+  of the uint16, so the file looks like the stream in any viewer and `>> 6` returns the counts —
+  and `npy` gets `raw`. The default was `raw` until 2026-10-15: those stills sit in the bottom
+  1/64 of the file's range and every viewer showed them near-black although exposure and gain
+  were the stream's.
 - Optional extras probed at connect, registered only if present: black_level, hot-pixel
   correction, LED. Trigger modes deferred (SW-triggered pinned). All scalar controls on the Zelux
   are live-settable while armed — no disarm-wrapper machinery.
@@ -369,6 +374,15 @@ New/changed:
   `stop_reason`). `Cache-Control: no-store` on /stream and /snapshot.
 - **Status line** per camera: model, serial, image size, acq fps (engine-measured), saturation %,
   REC state — all from session/engine caches, no driver calls.
+- **Downscaled stream** (`/stream?w=<px>`, display only). A viewer showing the camera smaller
+  than the sensor (the parent DAQ's dashboard tiles) asks for a maximum width; `render` shrinks
+  the native frame with INTER_AREA *before* the 8-bit conversion, overlays and JPEG, then draws
+  the overlays at the full frame's pixel sizes (shrunk with the frame they would be unreadable),
+  fitting the status line and moving the REC label down when the frame is narrow. Saturation and
+  the histogram still read the native frame. Floored at `MIN_STREAM_WIDTH` (160). No `w`, `w=0`,
+  or `w` ≥ the frame's width takes the original code path, byte for byte
+  (`tests/test_stream_downscale.py` pins it against a verbatim copy). Recording, timelapse and
+  `/snapshot` never use it.
 
 ## 5. Graceful failure rules (summary)
 

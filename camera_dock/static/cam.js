@@ -518,8 +518,17 @@ $("autoexp").onclick = async () => {
   stat(ok ? `exposure → ${(j.exposure / 1000).toFixed(2)} ms` : `auto-exposure: ${j.detail}`);
   loadCaps();
 };
+// Pixel scaling for saved stills. Remembered per viewer (never required).
+for (const id of ["snap-scale", "tl-scale"]) {
+  try {
+    const v = localStorage.getItem("dock." + id);
+    if (v && [...$(id).options].some(o => o.value === v)) $(id).value = v;
+  } catch (e) { }
+  $(id).onchange = () => { try { localStorage.setItem("dock." + id, $(id).value); } catch (e) { } };
+}
 $("snap").onclick = async () => {
-  const { ok, j } = await post(`/snapshot/save?fmt=${$("snap-fmt").value}`);
+  const { ok, j } = await post(`/snapshot/save?fmt=${$("snap-fmt").value}` +
+                               `&scale=${$("snap-scale").value}`);
   stat(ok ? `snapshot → ${j.path}` : `snapshot: ${j.detail}`);
 };
 
@@ -630,7 +639,8 @@ $("tl-btn").onclick = async () => {
       const i = parseFloat($("tl-int").value), h = parseFloat($("tl-hrs").value);
       if (!isFinite(i) || i < 1) { $("tl-stat").textContent = "invalid interval (min 1 s)"; return; }
       if (!isFinite(h) || h < 0) { $("tl-stat").textContent = "invalid hours (0 = until stopped)"; return; }
-      const q = `interval=${i}&hours=${h}&dir=${encodeURIComponent($("tl-dir").value.trim())}&fmt=${$("tl-fmt").value}`;
+      const q = `interval=${i}&hours=${h}&dir=${encodeURIComponent($("tl-dir").value.trim())}` +
+                `&fmt=${$("tl-fmt").value}&scale=${$("tl-scale").value}`;
       const { ok, j, status } = await post(`/timelapse/start?${q}`);
       if (!ok) { $("tl-stat").textContent = "error: " + (j.detail || status); return; }
       setTl(true);
@@ -648,7 +658,12 @@ async function pollTl() {
   try {
     const j = await (await fetch(BASE + "/timelapse/status")).json();
     if (j.running) {
-      if (!tlOn) setTl(true);
+      if (!tlOn) {
+        setTl(true);
+        // Show what the running timelapse is writing, not this page's defaults.
+        if (j.fmt) $("tl-fmt").value = j.fmt;
+        if (j.scale) $("tl-scale").value = j.scale;
+      }
       if (!$("tl-dir").value) $("tl-dir").value = j.dir;
       $("tl-stat").textContent = tlLine(j);
     } else if (tlOn) {

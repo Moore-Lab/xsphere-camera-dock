@@ -35,6 +35,12 @@ if (window.parent !== window) document.documentElement.classList.add("embedded")
       <button id="autoexp">auto-exposure</button>
       <button id="snap">snapshot</button>
       <select id="snap-fmt"><option>tiff</option><option>png</option><option>npy</option></select>
+      <select id="snap-scale" class="still-scale" aria-label="snapshot pixel scaling"
+              title="how pixel values are written: the Zelux is 10-bit, so raw values look ~64x darker than the live view">
+        <option value="align" selected>full depth (16-bit)</option>
+        <option value="view">as shown live (8-bit)</option>
+        <option value="raw">raw sensor values</option>
+      </select>
       <label style="display:inline"><input type="checkbox" id="hist"> histogram</label>
     </div>
     <div class="row roi-fields" id="roi-row">
@@ -107,6 +113,12 @@ if (window.parent !== window) document.documentElement.classList.add("embedded")
       every <input type="text" id="tl-int" value="30" style="width:44px"> s &nbsp;
       for <input type="text" id="tl-hrs" value="10" style="width:44px"> h
       <select id="tl-fmt"><option>tiff</option><option>png</option><option>npy</option></select>
+      <select id="tl-scale" class="still-scale" aria-label="timelapse pixel scaling"
+              title="how pixel values are written: the Zelux is 10-bit, so raw values look ~64x darker than the live view">
+        <option value="align" selected>full depth (16-bit)</option>
+        <option value="view">as shown live (8-bit)</option>
+        <option value="raw">raw sensor values</option>
+      </select>
       <div style="margin-top:5px"><input type="text" id="tl-dir" style="width:100%"
         placeholder="save folder (blank = captures/timelapse_...)"></div>
       <div style="margin-top:5px"><button id="tl-btn">&#9654; start timelapse</button>

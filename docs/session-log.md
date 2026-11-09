@@ -13,6 +13,25 @@ See the [README](../README.md) for this repo's roadmap.
 
 ---
 
+## 2026-10-15 — Saved stills look like the live view
+
+**Context.** The owner's snapshots and timelapse stills came out very dark although the camera
+was set so everything was visible. Measured on that day's Zelux timelapse: uint16 TIFFs, max
+1022 (exposure right, touching saturation), mean 195 — the sensor's 10-bit counts written raw,
+i.e. in the bottom 1/64 of the 16-bit range, which every viewer shows near-black. Exposure and
+gain were the stream's; only the save-time scaling differed. The panel's multi-camera
+acquisition already defaulted to `view`; the camera page's snapshot and timelapse, and the panel
+dashboard's snapshot button, had no choice and got the `raw` default.
+
+- **Default by format** (`webapp._default_scale`): tiff/png → `align` (lossless, `>> 6` gives the
+  counts back, looks like the stream), npy → `raw`. Snapshot save gained `scale=`; both routes
+  report the scale used. Fixes the dashboard's snapshot button without touching the panel.
+- **Camera page:** a pixel-scaling dropdown for snapshot and timelapse, worded like the panel's,
+  remembered per browser; a page reloaded during a timelapse shows the run's format and scaling.
+- Verified on the sim dock (10-bit, bright scene): stream 52.0/255, new default still 52.2/255
+  as a viewer shows it, the old raw still 0.4/255. `tests/test_still_scaling.py` (8).
+- Stills already saved raw are intact and can be brightened exactly (× 64 for the Zelux).
+
 ## 2026-10-15 — Recording encodes in real time; long takes no longer fill the disk
 
 **Context.** The owner found recording unusable: a ~20 min take would bring the computer down.
@@ -46,6 +65,53 @@ runs about as long as the take.
   teardown saves. Full suite 121 passed.
 - Requires ffmpeg (here: winget `Gyan.FFmpeg` 9.0). Frames stay 8-bit as before; the Zelux's
   10-bit depth is not preserved (FFV1 could carry gray16 if that is ever needed).
+
+## 2026-10-15 — Downscaled MJPEG stream: `GET /cam/{name}/stream?w=<px>`
+
+**Context.** The parent DAQ's new dashboard shows four cameras at once, each a few hundred
+pixels across, yet every stream encoded the full 1440×1080 frame (q80, up to 30 fps). That is
+four full-resolution encodes on the acquisition machine and the full bandwidth to a remote
+browser, for tiles that throw most of the pixels away. Remote operation is a project goal.
+
+- **`w` = the widest the viewer will show the picture**, in device pixels. `CameraSession.render`
+  hands a frame wider than that to the new `_render_small`, which shrinks the native frame with
+  INTER_AREA first (before the 8-bit conversion, as `_resize_frame` does for timelapses), so the
+  colour conversion, overlays and JPEG all run on the small image.
+- **Overlays drawn after the shrink**, at the full frame's pixel sizes. Drawn on the full frame and
+  shrunk with it they come out a third of their size, too small to read. The status line shrinks
+  to fit a narrow frame, and the REC/ENCODING label drops to a second line when it would collide.
+  Saturation and the histogram still read the native frame: averaging would hide the clipped
+  pixels the saturation readout exists for.
+- **Default untouched.** No `w`, `w=0`, or `w` ≥ the frame width takes the old code path, byte for
+  byte. `w` is floored at `MIN_STREAM_WIDTH` = 160 so the overlays always fit. Display only:
+  recording, timelapse and `/snapshot` never call it.
+- **Tests:** `tests/test_stream_downscale.py` (27). The default and over-wide paths are compared
+  byte for byte against a verbatim copy of the old `render` (status/hist/REC state combinations,
+  clock frozen). Requested widths give the expected JPEG dimensions (landscape, portrait, ROI).
+  The shrink is a true block average. Overlays fit at 160–720 px while recording. The route
+  passes `w` through, with the floor applied. Full suite 108 passed.
+- **Measured on the sim panel** (`daq-sim-dash`, port 8033, four 1440×1080 sims; never the
+  live rig). Four stream clients held for 20 s each, with the panel process's CPU sampled. The
+  sims alone burn 386 % of a core generating frames, so the stream cost is the excess over that:
+
+  | stream | KiB/frame | stream fps | 4-stream MB/s | panel CPU (excess) |
+  |---|---|---|---|---|
+  | full (no `w`) | 40.9 | 16.3 | 2.73 | 568–574 % (≈185 %) |
+  | `w=960` | 19.7 | 18.6 | 1.51 | 523 % (≈137 %) |
+  | `w=720` | 12.8 | 20.0 | 1.05 | 461 % (≈75 %) |
+  | `w=480` | 8.5 | 21.3 | 0.75 | 435 % (≈49 %) |
+
+  Per encoded frame that is about 28 → 9 → 6 ms of CPU. Stream fps rises because the generator
+  sleeps a full period *after* each encode, so a faster encode means more frames. Single-thread
+  micro-benchmark of `encode` on one frame: 8.7 ms full, 4.4 ms at 720, 2.4 ms at 480. Sim
+  frames are smooth and compress far better than real ones, so the absolute MB/s here
+  understates the rig. The ratio per frame (31 % at 720, 21 % at 480) is what carries over.
+- **Seen in passing:** `imaging.draw_timestamp` costs ~3.3 ms on a full frame, because it copies
+  and blends the *whole* image to darken one corner. Blending just the box would be identical
+  output for a third of the full-frame encode. Not changed here: recordings burn their timestamp
+  through it too.
+
+---
 
 ## 2026-10-14 — IDS uEye / Thorlabs DCx camera joins the dock (`ids`, `dcc`)
 
