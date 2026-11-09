@@ -13,6 +13,51 @@ See the [README](../README.md) for this repo's roadmap.
 
 ---
 
+## 2026-11-08 — Always-on archive; timelapse all and record all
+
+**Context.** Lucas wants every camera photographed at 1 Hz all the time, as a permanent record that
+never freezes the camera settings (a timelapse or a recording blocks region and orientation
+changes), plus one-click "timelapse all" (quick rates, never reduced, supersedes the archive) and
+"record all". The archive layout is the contract in `D:\xsphere-data\README.md`, which the parent's
+reducer (`xsphere_daq/archive_reduce.py`) reads.
+
+- `camera_dock/archive.py` (new) `Archive`: one thread samples `engine.latest()` per camera at the
+  configured rate (no driver calls: exposure, gain and ROI come from session caches), a second
+  encodes 8-bit "view" PNGs and writes `camera\archive\<day>\<camera>\<HH>\<camera>_<stamp>.png`
+  (via `.part` + rename) and appends one `frames.csv` row (open/append/close). Queue of 16: a slow
+  disk drops frames (counted), stale ticks are counted, errors go to status. It is not a
+  `Timelapse`, so nothing refuses a region, orientation, exposure or binning change; frames change
+  size. A running manual timelapse on a camera pauses it there ("superseded"), it resumes after.
+- Safety: root `$XSPHERE_DATA_ROOT` else `D:\xsphere-data`; it never creates the root, pauses with
+  the reason below 50 GB free or without a writable root (checked every 30 s and after a write
+  error), never falls back to C:. Sim cameras are never archived at the default root, and a
+  sim-only panel cannot rewrite the real config (409).
+- Config `camera\archive\archive_config.json` (enabled, rate_hz 1/3600..2, resolution full|half,
+  per-camera enable), read at start, changed live, saved atomically. Day-folder frame counts and
+  sizes are walked once per process off the request path (plus what this process writes), with
+  `REDUCED.json` and the reducer's scheduled task (`schtasks`) for the pages.
+- `webapp.py`: `CameraSession.status_gain` / `status_roi` caches (refreshed with the others, and on
+  gain writes); `create_app(role_of=, archive=)` builds the archive (`app.state.archive`; its own
+  lifespan starts/stops it); `AllCameras`: timelapse all into
+  `captures/timelapse_<YYYYMMDD_HHMM>[_<tag>]/<role>_<camera>/` (a new folder per run, cameras in a
+  timelapse of their own left alone, a camera that drops rejoins, a hand-stopped one does not) and
+  record all (each session's `record_start`); stop ends only what it started unless `every=1`.
+  Routes: `/archive/status|config|days`, `/all/status`, `/all/timelapse/start|stop|status`,
+  `/all/record/start|stop|status`.
+- `frames.csv` formats: `roi` = sensor `x y w h` (space-separated), `orientation` = `rot0|rot90|..`
+  with `+mirror`, `width,height` = the saved PNG. Binning is not a contract column.
+- Measured: PNG encode of a full Zelux frame ~25 ms (GIL released); from tonight's half-size
+  timelapse, full-size frames are ~0.1-0.45 MB, so the five cameras at 1 Hz write ~100 GB/day.
+- Tests: `tests/test_archive.py` (18): contract layout and columns, never blocks region /
+  orientation / exposure / gain changes, superseded and resumed, refuses without root or below the
+  floor (and never creates the root), stale and dropped counts, config persists, routes,
+  timelapse-all folders and rejoin, record all. `conftest.py` points `XSPHERE_DATA_ROOT` at a temp
+  dir. Suite: 169 passed.
+- Verified on a simulated panel (port 8050, scratch root, Thorlabs discovery stubbed): archive
+  rows/PNGs, config persisted over a restart, the dashboard card and the Timelapse page driving
+  timelapse all (presets, custom "2 min", tag), record all (limit and stop), per-camera archive
+  toggle and rate. Needs a panel restart to reach the rig.
+
 ## 2026-10-29 — The roster changes while the server runs: add and remove cameras
 
 **Context.** Lucas wants to take a camera off the dashboard (an × on its tile) and add one,

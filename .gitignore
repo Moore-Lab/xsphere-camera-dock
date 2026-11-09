@@ -18,6 +18,8 @@ presets/
 recordings/*
 !recordings/.gitkeep
 !recordings/README.md
+# Junctions into D:\xsphere-data from the 11-08 data move: data, never code
+warmup_20260902/
 *.tiff
 *.tif
 *.avi

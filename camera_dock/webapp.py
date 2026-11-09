@@ -39,6 +39,20 @@ Roster endpoints (the camera list itself can change while the server runs):
     GET  /drivers?scan=0|1     driver tokens; scan=1 also enumerates attached units
     POST /cameras/add?token=   e.g. zelux:32943 — connect it and add it
 
+Always-on archive (archive.py; every camera at 1 Hz onto the data drive):
+
+    GET  /archive/status  ·  GET /archive/days (day folders, sizes, reduced, disk)
+    GET  /archive/config  ·  POST /archive/config?enabled=&rate_hz=&resolution=
+                                                 &camera=&camera_enabled=
+
+Every camera at once (AllCameras):
+
+    GET  /all/status           archive + timelapse all + record all, one poll
+    POST /all/timelapse/start?interval=|rate_hz=&tag=&hours=&fmt=&scale=&resolution=
+    POST /all/timelapse/stop?every=0|1   ·  GET /all/timelapse/status
+    POST /all/record/start?max_seconds=&quality=
+    POST /all/record/stop?every=0|1      ·  GET /all/record/status
+
 Error convention: 404 unknown camera · 409 state conflict (recording, timelapse,
 wedged) · 422 control unsupported/invalid · 503 camera unavailable.
 
@@ -54,6 +68,7 @@ import argparse
 import asyncio
 import os
 import threading
+import time
 from datetime import datetime
 from time import perf_counter, sleep
 from typing import Optional
@@ -65,6 +80,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, Response, StreamingResponse
 
 from . import calibration, imaging, orientation, presets
+from .archive import Archive, Refused as _ArchiveRefused
 from .base import Frame
 from .drivers import detect as detect_cameras, make_camera, registered as registered_drivers
 from .engine import AcquisitionEngine
@@ -302,6 +318,9 @@ class CameraSession:
         # Caches for the render path (never call the driver per streamed frame).
         self.expected_shape: Optional[tuple] = None   # (h, w) of current geometry
         self.status_exposure_us: Optional[float] = None
+        # Read per frame by the archive (archive.py), which never calls the driver.
+        self.status_gain: Optional[float] = None
+        self.status_roi: Optional[tuple] = None       # sensor (x, y, w, h)
         self._sat_max = 255
 
     # --- lifecycle ---------------------------------------------------------
@@ -373,6 +392,13 @@ class CameraSession:
             self.expected_shape = None
         v = self.camera.get("exposure")
         self.status_exposure_us = v.value if v.ok else None
+        g = self.camera.get("gain")
+        self.status_gain = g.value if g.ok else None
+        try:
+            self.status_roi = (tuple(int(x) for x in self.camera.get_roi())
+                               if self.has_roi else None)
+        except Exception:
+            self.status_roi = None
 
     def stop(self) -> None:
         """Release the camera (engine + disconnect). Joins a running encode."""
@@ -976,8 +1002,255 @@ def stop_all(sessions: dict) -> None:
         pass
 
 
+def _clean_tag(tag: str) -> str:
+    """A folder-safe tag: letters, digits, _ . - (anything else becomes _)."""
+    out = "".join(c if c in _TOKEN_CHARS else "_" for c in (tag or "").strip())
+    return out.strip("_.-")[:60]
+
+
+class AllCameras:
+    """Timelapse all and record all: one action on every connected camera.
+
+    Built on each session's own timelapse_start / record_start, so the per-camera
+    rules still hold: a camera already in a timelapse of its own (or recording)
+    is left alone and reported. It remembers what it started, so stop ends only
+    that, unless asked for every one.
+
+    Timelapse folders: captures/timelapse_<YYYYMMDD_HHMM>[_<tag>]/<role>_<camera>/
+    (camera alone without a role). They are manual captures: never reduced.
+    A camera that drops out of a running timelapse-all rejoins it when it is
+    connected again (a disconnect clears its timelapse; a stop by hand does not,
+    so a camera stopped from its own page stays stopped).
+    """
+
+    REJOIN_S = 5.0
+
+    def __init__(self, sessions: dict, role_of=None) -> None:
+        self.sessions = sessions
+        self.role_of = role_of
+        self.lock = threading.Lock()
+        self.tl: Optional[dict] = None        # the last timelapse-all
+        self.rec: Optional[dict] = None       # the last record-all
+        self._rejoin: Optional[threading.Thread] = None
+
+    def _role(self, name: str) -> str:
+        try:
+            return str(self.role_of(name) or "") if self.role_of else ""
+        except Exception:
+            return ""
+
+    # --- timelapse all -------------------------------------------------------
+    def _tl_ours(self, s: "CameraSession") -> bool:
+        run, tl = self.tl, s.timelapse
+        d = run["cameras"].get(s.name) if run else None
+        return bool(d and tl is not None and tl.running
+                    and os.path.normcase(tl.directory) == os.path.normcase(d))
+
+    def timelapse_start(self, interval_s: float, tag: str = "", hours: float = 0.0,
+                        fmt: str = "png", scale: str = "view",
+                        resolution: str = "full") -> dict:
+        interval_s = float(interval_s)
+        if not interval_s >= 1.0:
+            raise ValueError("interval must be at least 1 second (at most 1 Hz)")
+        hours = float(hours or 0.0)
+        if hours < 0:
+            raise ValueError("hours must be >= 0 (0 = until stopped)")
+        fmt = (fmt or "png").lower()
+        if fmt not in imaging.SNAPSHOT_FORMATS:
+            raise ValueError(f"format must be one of {', '.join(imaging.SNAPSHOT_FORMATS)}")
+        scale = (scale or _default_scale(fmt)).lower()
+        if scale not in SNAPSHOT_SCALES:
+            raise ValueError(f"scale must be one of {', '.join(SNAPSHOT_SCALES)}")
+        resolution = (resolution or "full").lower()
+        if resolution not in RESOLUTIONS:
+            raise ValueError(f"resolution must be one of {', '.join(RESOLUTIONS)}")
+        tag = _clean_tag(tag)
+        with self.lock:
+            snapshot = list(self.sessions.values())
+            if any(self._tl_ours(s) for s in snapshot):
+                raise _Conflict("a timelapse-all is running: stop it first")
+            base = "captures/timelapse_" + datetime.now().strftime("%Y%m%d_%H%M") + (
+                f"_{tag}" if tag else "")
+            run_dir, k = base, 2
+            while os.path.exists(resolve(run_dir)):   # never mix two runs in a folder
+                run_dir, k = f"{base}-{k}", k + 1
+            started, already, failed, skipped = {}, [], {}, []
+            for s in snapshot:
+                if not s.ok:
+                    skipped.append(s.name)
+                    continue
+                role = self._role(s.name)
+                sub = f"{role}_{s.name}" if role else s.name
+                try:
+                    st = s.timelapse_start(interval_s, hours, f"{run_dir}/{sub}",
+                                           fmt, scale, resolution)
+                except Exception as exc:
+                    failed[s.name] = str(exc)
+                    continue
+                if st.get("already_running"):
+                    already.append(s.name)
+                else:
+                    started[s.name] = st["dir"]
+            if started:
+                self.tl = {"dir": resolve(run_dir), "interval_s": interval_s, "tag": tag,
+                           "hours": hours, "fmt": fmt, "scale": scale,
+                           "resolution": resolution, "cameras": started,
+                           "started": datetime.now().isoformat(timespec="seconds"),
+                           "started_unix": time.time(), "stopped": False}
+                self._start_rejoin()
+        return {"started": list(started), "already_running": already, "failed": failed,
+                "skipped": skipped, "dir": resolve(run_dir) if started else None,
+                "interval_s": interval_s}
+
+    def timelapse_stop(self, every: bool = False) -> dict:
+        with self.lock:
+            if self.tl is not None:
+                self.tl["stopped"] = True     # no rejoin from here on
+            names = [s.name for s in list(self.sessions.values())
+                     if s.timelapse is not None and s.timelapse.running
+                     and (every or self._tl_ours(s))]
+        stopped = {}
+        for name in names:
+            s = self.sessions.get(name)
+            if s is None:
+                continue
+            try:
+                st = s.timelapse_stop()
+                stopped[name] = {"taken": st.get("taken"), "dir": st.get("dir")}
+            except Exception as exc:
+                stopped[name] = {"error": str(exc)}
+        return {"stopped": stopped}
+
+    def timelapse_status(self) -> dict:
+        snapshot = list(self.sessions.values())
+        run = self.tl
+        ours = [s for s in snapshot if self._tl_ours(s)]
+        others = [s.name for s in snapshot
+                  if s.timelapse is not None and s.timelapse.running and s not in ours]
+        cams = {}
+        if run:
+            for name in run["cameras"]:
+                s = self.sessions.get(name)
+                if s is None:
+                    cams[name] = {"state": "removed"}
+                elif s in ours:
+                    cams[name] = dict(s.timelapse_status(), state="capturing")
+                else:
+                    cams[name] = {"state": "disconnected" if not s.ok else "stopped"}
+        return {"running": bool(ours), "capturing": [s.name for s in ours],
+                "others": others, "run": run, "cameras": cams}
+
+    def _start_rejoin(self) -> None:
+        if self._rejoin is not None and self._rejoin.is_alive():
+            return
+        self._rejoin = threading.Thread(target=self._rejoin_loop, name="tl-all-rejoin",
+                                        daemon=True)
+        self._rejoin.start()
+
+    def _rejoin_loop(self) -> None:
+        while True:
+            sleep(self.REJOIN_S)
+            run = self.tl
+            if run is None or run["stopped"]:
+                return
+            if run["hours"] and time.time() > run["started_unix"] + run["hours"] * 3600:
+                return
+            for name, d in list(run["cameras"].items()):
+                s = self.sessions.get(name)
+                # timelapse None = it went with a disconnect (or never ran here);
+                # a stopped Timelapse object = stopped by hand: leave it.
+                if s is None or not s.ok or s.timelapse is not None:
+                    continue
+                left = (run["started_unix"] + run["hours"] * 3600 - time.time()) / 3600 \
+                    if run["hours"] else 0.0
+                try:
+                    with self.lock:
+                        if self.tl is not run or run["stopped"]:
+                            return
+                        s.timelapse_start(run["interval_s"], max(left, 0.0), d,
+                                          run["fmt"], run["scale"], run["resolution"])
+                    print(f"[{name}] rejoined the timelapse-all", flush=True)
+                except Exception:
+                    pass
+
+    # --- record all ------------------------------------------------------------
+    def _rec_ours(self, s: "CameraSession") -> bool:
+        run = self.rec
+        return bool(run and s.rec_state == "recording"
+                    and run["cameras"].get(s.name) == s.rec_path)
+
+    def record_start(self, max_seconds: float = 0.0, quality: str = DEFAULT_QUALITY) -> dict:
+        if quality not in QUALITIES:
+            raise ValueError(f"unknown quality '{quality}' (choose from {', '.join(QUALITIES)})")
+        max_seconds = float(max_seconds or 0.0)
+        if max_seconds < 0:
+            raise ValueError("max_seconds must be >= 0 (0 = until stopped)")
+        with self.lock:
+            snapshot = list(self.sessions.values())
+            if any(self._rec_ours(s) for s in snapshot):
+                raise _Conflict("a record-all is running: stop it first")
+            started, busy, failed, skipped = {}, {}, {}, []
+            for s in snapshot:
+                if not s.ok:
+                    skipped.append(s.name)
+                    continue
+                try:
+                    started[s.name] = s.record_start(max_seconds, 0, quality)["path"]
+                except _Conflict as exc:
+                    busy[s.name] = str(exc)
+                except Exception as exc:
+                    failed[s.name] = str(exc)
+            if started:
+                self.rec = {"cameras": started, "quality": quality,
+                            "max_seconds": max_seconds,
+                            "started": datetime.now().isoformat(timespec="seconds"),
+                            "started_unix": time.time()}
+        return {"started": list(started), "busy": busy, "failed": failed,
+                "skipped": skipped, "paths": started}
+
+    def record_stop(self, every: bool = False) -> dict:
+        with self.lock:
+            names = [s.name for s in list(self.sessions.values())
+                     if s.rec_state == "recording" and (every or self._rec_ours(s))]
+        stopped = {}
+        for name in names:
+            s = self.sessions.get(name)
+            if s is None:
+                continue
+            try:
+                stopped[name] = s.record_stop()["path"]
+            except Exception as exc:
+                stopped[name] = f"error: {exc}"
+        return {"stopped": stopped}
+
+    def record_status(self) -> dict:
+        snapshot = list(self.sessions.values())
+        run = self.rec
+        ours = [s for s in snapshot if self._rec_ours(s)]
+        others = [s.name for s in snapshot if s.rec_state == "recording" and s not in ours]
+        cams = {}
+        if run:
+            for name in run["cameras"]:
+                s = self.sessions.get(name)
+                if s is None:
+                    cams[name] = {"rec_state": "removed"}
+                    continue
+                st = s.record_status()
+                if not self._rec_ours(s) and st.get("rec_state") == "recording":
+                    st = {"rec_state": "idle"}     # recording something else now
+                cams[name] = st
+        elapsed = None
+        if ours and run:
+            elapsed = round(time.time() - run["started_unix"], 1)
+        return {"running": bool(ours), "recording": [s.name for s in ours],
+                "others": others, "run": run, "elapsed_s": elapsed, "cameras": cams,
+                "qualities": {k: v["label"] for k, v in QUALITIES.items()},
+                "default_quality": DEFAULT_QUALITY}
+
+
 def create_app(sessions: dict, *, manage_lifecycle: bool = True,
-               remove_guard=None, on_roster_change=None):
+               remove_guard=None, on_roster_change=None, role_of=None,
+               archive=True):
     """Build the FastAPI app for ``{name: CameraSession}``.
 
     ``manage_lifecycle=False`` omits the startup/shutdown lifespan so a parent
@@ -996,16 +1269,36 @@ def create_app(sessions: dict, *, manage_lifecycle: bool = True,
     after every add or remove (the panel saves them so a restart keeps the
     change). If it raises, the change still stands and the reply says it was
     not saved.
+
+    ``role_of(name) -> str``: the camera's role (closeup, wide, ...), for the
+    archive's frames.csv and the timelapse-all folder names.
+
+    ``archive``: the always-on archive (archive.py), built here unless False;
+    an Archive instance is used as is. It is ``app.state.archive`` and runs
+    from ``start()`` to ``stop()``: the lifespan below does both, and a parent
+    with manage_lifecycle=False calls them itself.
     """
+    if isinstance(archive, Archive):
+        arch = archive
+    else:
+        arch = Archive(sessions, role_of=role_of) if archive else None
+    allcams = AllCameras(sessions, role_of=role_of)
+
     @asynccontextmanager
     async def lifespan(app):
         start_all(sessions)
+        if arch is not None:
+            arch.start()
         try:
             yield
         finally:
+            if arch is not None:
+                arch.stop()
             stop_all(sessions)
 
     app = FastAPI(lifespan=lifespan) if manage_lifecycle else FastAPI()
+    app.state.archive = arch
+    app.state.all_cameras = allcams
 
     def sess(name: str, *, need_ok: bool = True) -> CameraSession:
         s = sessions.get(name)
@@ -1119,9 +1412,14 @@ def create_app(sessions: dict, *, manage_lifecycle: bool = True,
             raise HTTPException(422, result.error)
         if ctl == "exposure" and result.value is not None:
             s.status_exposure_us = result.value
+        if ctl == "gain" and result.value is not None:
+            s.status_gain = result.value
         se = result.side_effects.get("exposure")
         if se and se.get("value") is not None:
             s.status_exposure_us = se["value"]
+        sg = result.side_effects.get("gain")
+        if sg and sg.get("value") is not None:
+            s.status_gain = sg["value"]
         return {"control": ctl, **result.as_dict()}
 
     @app.get("/cam/{name}/control/{ctl}")
@@ -1235,6 +1533,95 @@ def create_app(sessions: dict, *, manage_lifecycle: bool = True,
     @app.get("/cam/{name}/timelapse/status")
     def timelapse_status(name: str):
         return sess(name, need_ok=False).timelapse_status()
+
+    # --- the always-on archive ---
+    def _arch() -> Archive:
+        if arch is None:
+            raise HTTPException(503, "the archive is off in this server")
+        return arch
+
+    @app.get("/archive/status")
+    def archive_status():
+        return _arch().status()
+
+    @app.get("/archive/config")
+    def archive_config():
+        return _arch().get_config()
+
+    @app.post("/archive/config")
+    def archive_set_config(enabled: Optional[bool] = None, rate_hz: Optional[float] = None,
+                           interval_s: Optional[float] = None,
+                           resolution: Optional[str] = None, camera: Optional[str] = None,
+                           camera_enabled: Optional[bool] = None):
+        if interval_s is not None:
+            if rate_hz is not None:
+                raise HTTPException(422, "give rate_hz or interval_s, not both")
+            if interval_s <= 0:
+                raise HTTPException(422, "interval_s must be > 0")
+            rate_hz = 1.0 / interval_s
+        try:
+            return _arch().set_config(enabled=enabled, rate_hz=rate_hz,
+                                      resolution=resolution, camera=camera,
+                                      camera_enabled=camera_enabled)
+        except _ArchiveRefused as exc:
+            raise HTTPException(409, str(exc))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+
+    @app.get("/archive/days")
+    def archive_days():
+        return _arch().days()
+
+    # --- every camera at once ---
+    @app.get("/all/status")
+    def all_status():
+        """One poll for the dashboard: archive, timelapse all, record all."""
+        return {"archive": arch.status() if arch is not None else {"available": False},
+                "timelapse": allcams.timelapse_status(),
+                "record": allcams.record_status()}
+
+    @app.post("/all/timelapse/start")
+    def all_timelapse_start(interval: Optional[float] = None,
+                            rate_hz: Optional[float] = None, tag: str = "",
+                            hours: float = 0.0, fmt: str = "png", scale: str = "view",
+                            resolution: str = "full"):
+        if (interval is None) == (rate_hz is None):
+            raise HTTPException(422, "give interval= (seconds) or rate_hz=")
+        if rate_hz is not None:
+            if rate_hz <= 0:
+                raise HTTPException(422, "rate_hz must be > 0")
+            interval = 1.0 / rate_hz
+        try:
+            return allcams.timelapse_start(interval, tag, hours, fmt, scale, resolution)
+        except _Conflict as exc:
+            raise HTTPException(409, str(exc))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+
+    @app.post("/all/timelapse/stop")
+    def all_timelapse_stop(every: bool = False):
+        return allcams.timelapse_stop(every=every)
+
+    @app.get("/all/timelapse/status")
+    def all_timelapse_status():
+        return allcams.timelapse_status()
+
+    @app.post("/all/record/start")
+    def all_record_start(max_seconds: float = 0.0, quality: str = DEFAULT_QUALITY):
+        try:
+            return allcams.record_start(max_seconds, quality)
+        except _Conflict as exc:
+            raise HTTPException(409, str(exc))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+
+    @app.post("/all/record/stop")
+    def all_record_stop(every: bool = False):
+        return allcams.record_stop(every=every)
+
+    @app.get("/all/record/status")
+    def all_record_status():
+        return allcams.record_status()
 
     # --- calibration (pixel -> micrometre scale) ---
     @app.get("/cam/{name}/calibration")
