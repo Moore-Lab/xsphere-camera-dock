@@ -31,7 +31,13 @@ Per-camera endpoints (prefix ``/cam/{name}``):
     GET  /calibration  ·  POST /calibration/save?name=&um_per_px=&label=&notes=
                        ·  POST /calibration/load?name=  ·  /calibration/clear
                        ·  POST /calibration/delete?name=
-    POST /connect  ·  POST /disconnect
+    POST /connect  ·  POST /disconnect  ·  POST /remove (out of the roster)
+
+Roster endpoints (the camera list itself can change while the server runs):
+
+    GET  /cameras              every session's info, in roster order
+    GET  /drivers?scan=0|1     driver tokens; scan=1 also enumerates attached units
+    POST /cameras/add?token=   e.g. zelux:32943 — connect it and add it
 
 Error convention: 404 unknown camera · 409 state conflict (recording, timelapse,
 wedged) · 422 control unsupported/invalid · 503 camera unavailable.
@@ -60,7 +66,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 
 from . import calibration, imaging, orientation, presets
 from .base import Frame
-from .drivers import make_camera
+from .drivers import detect as detect_cameras, make_camera, registered as registered_drivers
 from .engine import AcquisitionEngine
 from .orientation import Orientation
 from .paths import data_dir, resolve
@@ -70,6 +76,25 @@ STREAM_FPS = 30.0
 JPEG_QUALITY = 80
 MIN_STREAM_WIDTH = 160        # narrowest a downscaled stream (?w=) may be
 _STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+
+# Serializes changes to the camera roster (POST /cameras/add, /cam/{name}/remove)
+# against each other and against stop_all's teardown pass, so a camera added
+# while the rig comes down is either in the teardown or never added — never an
+# open handle nobody releases. Readers never take it: they iterate a snapshot
+# (list(sessions.values())), because a dict that changes size under a live
+# iterator raises, and the roster is polled every 2 s by every open page.
+# Module-level, not per-app: there is one roster per process.
+_roster_lock = threading.Lock()
+
+# A roster token: a driver name, optionally ":SERIAL". The key it becomes
+# (":" -> "-") is a URL path segment and a presets/orientation file name, so
+# nothing else gets through.
+_TOKEN_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
+
+
+def token_key(token: str) -> str:
+    """The session name for a roster token: URL-safe, ``zelux:123`` -> ``zelux-123``."""
+    return str(token).replace(":", "-")
 
 
 def _to_8bit(bit_depth: int):
@@ -249,9 +274,13 @@ class CameraSession:
     thread WITHOUT the lock (it never touches the camera).
     """
 
-    def __init__(self, name: str, camera) -> None:
+    def __init__(self, name: str, camera, token: Optional[str] = None) -> None:
         self.name = name
         self.camera = camera
+        # What the operator typed to get this camera ("zelux:32943"), kept so a
+        # saved roster can rebuild it. The name is that with ":" made URL-safe,
+        # which is not reversible for a serial that itself contains "-".
+        self.token = token or name
         # Orientation is how the camera is MOUNTED, so it is loaded here — before
         # any connect — and survives restarts (orientation.py).
         self.engine = AcquisitionEngine(camera, orientation.load(name))
@@ -518,7 +547,7 @@ class CameraSession:
 
     # --- info / capabilities ------------------------------------------------
     def info(self) -> dict:
-        d = {"name": self.name, "ok": self.ok, "error": self.error,
+        d = {"name": self.name, "token": self.token, "ok": self.ok, "error": self.error,
              "rec_state": self.rec_state,
              "timelapse_running": self.timelapse.running if self.timelapse else False,
              "acquisition_fps": round(self.engine.acquisition_fps, 1),
@@ -876,7 +905,7 @@ def start_all(sessions: dict) -> None:
         tsi.discover(force=True)
     except Exception:
         pass
-    for s in sessions.values():
+    for s in list(sessions.values()):
         try:
             s.start()
         except Exception as exc:          # belt and braces — start() shouldn't raise
@@ -896,7 +925,8 @@ def finalize_recordings(sessions: dict, timeout: float = 600.0) -> list:
     Never raises. Returns the names of the cameras that were finalized.
     """
     finalized = []
-    for s in sessions.values():
+    snapshot = list(sessions.values())
+    for s in snapshot:
         try:
             if s.rec_state == "recording":
                 s.record_stop()               # detach sink + spawn the encode
@@ -904,7 +934,7 @@ def finalize_recordings(sessions: dict, timeout: float = 600.0) -> list:
         except Exception as exc:
             s.error = str(exc)
             print(f"[{s.name}] could not stop recording: {exc}", flush=True)
-    for s in sessions.values():
+    for s in snapshot:
         try:
             s.join_encode(timeout=timeout)    # then wait for the files
         except Exception as exc:
@@ -921,13 +951,17 @@ def stop_all(sessions: dict) -> None:
     passes — every camera stops acquiring first, then the files are waited on —
     so no camera keeps capturing while another's file closes.
     """
-    for s in sessions.values():
-        try:
-            s.begin_stop()                # pass 1: everything stops acquiring
-        except Exception as exc:
-            s.error = str(exc)
-            print(f"[{s.name}] error during stop: {exc}", flush=True)
-    for s in sessions.values():
+    # Under the roster lock, so a camera mid-add finishes connecting and is
+    # stopped here rather than slipping in after the snapshot (see _roster_lock).
+    with _roster_lock:
+        snapshot = list(sessions.values())
+        for s in snapshot:
+            try:
+                s.begin_stop()            # pass 1: everything stops acquiring
+            except Exception as exc:
+                s.error = str(exc)
+                print(f"[{s.name}] error during stop: {exc}", flush=True)
+    for s in snapshot:
         try:
             s.join_encode()               # pass 2: wait for the files
         except Exception as exc:
@@ -942,12 +976,26 @@ def stop_all(sessions: dict) -> None:
         pass
 
 
-def create_app(sessions: dict, *, manage_lifecycle: bool = True):
+def create_app(sessions: dict, *, manage_lifecycle: bool = True,
+               remove_guard=None, on_roster_change=None):
     """Build the FastAPI app for ``{name: CameraSession}``.
 
     ``manage_lifecycle=False`` omits the startup/shutdown lifespan so a parent
     app (xsphere_daq.panel) can own start_all/stop_all itself. All pages derive
     their API base from window.location, so mounting under any prefix works.
+
+    The roster can change while the app runs (POST /cameras/add,
+    POST /cam/{name}/remove); ``sessions`` is mutated in place, so a parent that
+    holds the same dict sees every change. Two optional hooks let the parent
+    take part, because the dock cannot know what else is using a camera:
+
+    ``remove_guard(name) -> str | None``: a reason to refuse removing that
+    camera now (the panel's: a capture or run list is using it), or None.
+
+    ``on_roster_change(tokens)``: called with the roster's tokens, in order,
+    after every add or remove (the panel saves them so a restart keeps the
+    change). If it raises, the change still stands and the reply says it was
+    not saved.
     """
     @asynccontextmanager
     async def lifespan(app):
@@ -998,7 +1046,7 @@ def create_app(sessions: dict, *, manage_lifecycle: bool = True):
 
     @app.get("/cameras")
     def cameras():
-        return [s.info() for s in sessions.values()]
+        return [s.info() for s in list(sessions.values())]
 
     # --- stream / snapshot ---
     @app.get("/cam/{name}/stream")
@@ -1264,6 +1312,105 @@ def create_app(sessions: dict, *, manage_lifecycle: bool = True):
             s._stop_locked()
         return {"connected": False}
 
+    # --- roster: add / remove cameras while the rig runs ---
+    def _roster_changed() -> dict:
+        """Tell the parent; never let its failure undo or hide the change."""
+        if on_roster_change is None:
+            return {}
+        try:
+            on_roster_change([s.token for s in list(sessions.values())])
+            return {"saved": True}
+        except Exception as exc:
+            print(f"[roster] change not saved: {exc}", flush=True)
+            return {"saved": False, "save_error": str(exc)}
+
+    def _same_unit(s: CameraSession, serial: str) -> bool:
+        # "zelux" (no serial), "ids:N" and "dcc:N" can all be the same unit, so
+        # the key alone does not say whether a detected camera is already here.
+        try:
+            return bool(serial) and s.ok and str(s.camera.device_info.get("serial")) == serial
+        except Exception:
+            return False
+
+    @app.get("/drivers")
+    def drivers(scan: int = 0):
+        """What can be added: driver tokens, and with ?scan=1 the attached units.
+
+        Scanning enumerates the hardware (drivers.detect), so it is the
+        operator's explicit action, never part of a poll.
+        """
+        out = {"drivers": registered_drivers(), "detected": None}
+        if scan:
+            found = detect_cameras()
+            snapshot = list(sessions.values())
+            for d in found:
+                d["in_panel"] = (token_key(d["token"]) in sessions
+                                 or any(_same_unit(s, d["serial"]) for s in snapshot))
+            out["detected"] = found
+        return out
+
+    @app.post("/cameras/add")
+    def cameras_add(token: str):
+        """Bring a camera into the roster and connect it.
+
+        A token whose driver exists is added even if it does not connect (not
+        plugged in yet, a mistyped serial): it appears as unavailable with the
+        reason and a connect button, exactly like an unreachable camera named
+        on the command line, and can be removed again. An unknown driver is
+        refused outright: that is a typo with nothing to retry.
+        """
+        token = (token or "").strip()
+        base, _, serial = token.partition(":")
+        if not base or not set(base + serial) <= _TOKEN_CHARS:
+            raise HTTPException(422, "a camera is a driver name, optionally with "
+                                     ":SERIAL (e.g. zelux:32943, ids:4103060588, sim)")
+        if base not in registered_drivers():
+            raise HTTPException(422, make_camera(token).reason)
+        key = token_key(token)
+        with _roster_lock:
+            if key in sessions:
+                raise HTTPException(409, f"'{key}' is already in the panel")
+            s = CameraSession(key, make_camera(token), token=token)
+            s.start()                         # never raises: ok / error
+            sessions[key] = s
+            saved = _roster_changed()
+        print(f"[roster] added {key}" + ("" if s.ok else f" (not connected: {s.error})"),
+              flush=True)
+        return {**s.info(), **saved}
+
+    @app.post("/cam/{name}/remove")
+    def cam_remove(name: str):
+        """Release a camera and take it out of the roster.
+
+        Refused while it records, runs a timelapse or is still finishing a
+        file, for the reason disconnect refuses: the operator asked for a
+        camera to go away, not for a recording to be cut. A camera that cannot
+        be released (a wedged acquisition) stays in the roster, so the handle
+        is never left open with nothing left that could close it.
+        """
+        with _roster_lock:
+            s = sess(name, need_ok=False)
+            reason = remove_guard(name) if remove_guard is not None else None
+            if reason:
+                raise HTTPException(409, reason)
+            with s.lock:
+                if s.rec_state == "recording":
+                    raise HTTPException(409, "stop recording before removing this camera")
+                if s.rec_state == "encoding":
+                    raise HTTPException(409, "still finishing its recording; try again in a moment")
+                if s.timelapse is not None and s.timelapse.running:
+                    raise HTTPException(409, "stop the timelapse before removing this camera")
+                try:
+                    s._stop_locked()
+                except Exception as exc:
+                    raise HTTPException(503, f"could not release '{name}': {exc}")
+                if getattr(s.camera, "is_connected", False):
+                    raise HTTPException(503, s.error or f"could not release '{name}'")
+            del sessions[name]
+            saved = _roster_changed()
+        print(f"[roster] removed {name}", flush=True)
+        return {"removed": name, **saved}
+
     return app
 
 
@@ -1294,10 +1441,10 @@ def main() -> None:
     args = parser.parse_args()
     sessions = {}
     for tok in args.cameras:
-        key = tok.replace(":", "-")          # URL-safe /cam/{key} namespace
+        key = token_key(tok)                 # URL-safe /cam/{key} namespace
         if key in sessions:
             raise SystemExit(f"duplicate camera '{tok}' — each must be distinct")
-        sessions[key] = CameraSession(key, make_camera(tok))
+        sessions[key] = CameraSession(key, make_camera(tok), token=tok)
     serve(sessions, host=args.host, port=args.port)
 
 

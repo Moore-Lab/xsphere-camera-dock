@@ -13,6 +13,32 @@ See the [README](../README.md) for this repo's roadmap.
 
 ---
 
+## 2026-10-29 — The roster changes while the server runs: add and remove cameras
+
+**Context.** Lucas wants to take a camera off the dashboard (an × on its tile) and add one,
+without restarting the panel. Until now the roster was the command line's, fixed at startup.
+Committed 2026-11-09; the code has run in the live panel since its 11-08 restart.
+
+- `drivers.registered()` lists the driver tokens `make_camera` can build; `drivers.detect()`
+  enumerates attached units (Thorlabs TSI for the Zelux, uEye for the IDS/DCx) as
+  `{token, driver, serial, model, in_use}`. It never raises. It touches the hardware, so it
+  runs only on the operator's explicit scan, never in a poll.
+- `webapp.py` routes: `GET /drivers?scan=0|1`, `POST /cameras/add?token=`,
+  `POST /cam/{name}/remove`. The session name is `token_key(token)` (`:` → `-`), and
+  `CameraSession.token` keeps what was typed so a saved roster can rebuild it.
+- **Add** keeps the command line's rule: a known driver is added even if it does not connect
+  (shown unavailable, with a connect button); an unknown driver is a typo and is refused (422).
+- **Remove** refuses (409) while the camera records, runs a timelapse or is finishing a file, or
+  when the parent's `remove_guard(name)` gives a reason. A camera that cannot be released stays
+  in the roster, so no open handle is ever left with nothing that could close it.
+- `create_app(remove_guard=, on_roster_change=)`: the parent's hooks. The panel refuses removal
+  during a capture or run list, and saves the tokens after every change; a failed save is
+  reported in the reply and does not undo the change.
+- `_roster_lock` serializes add, remove and `stop_all`'s teardown, so a camera added while the
+  rig comes down is either torn down or never added. Readers iterate a snapshot
+  (`list(sessions.values())`), since every open page polls the roster every 2 s.
+- Tests: `tests/test_roster.py` (16), hardware-free (sim cameras, detection faked).
+
 ## 2026-10-15 — Saved stills look like the live view
 
 **Context.** The owner's snapshots and timelapse stills came out very dark although the camera
