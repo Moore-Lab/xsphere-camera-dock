@@ -1,4 +1,6 @@
 # Dock-level dependencies. Per-camera SDKs live in each submodule's requirements.txt.
+# The Zelux SDK (thorlabs_tsi_sdk) is not on PyPI: README.md, "Install on a new
+# machine", has the steps, and `python -m camera_dock.check` says what is missing.
 numpy
 opencv-python          # acquisition engine, recorder, preview GUI, imaging helpers
 # ffmpeg (a program, not a pip package): recordings are encoded through it in real

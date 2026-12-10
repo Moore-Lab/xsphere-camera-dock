@@ -13,6 +13,119 @@ See the [README](../README.md) for this repo's roadmap.
 
 ---
 
+## 2026-12-10 — Portable: a new-machine install, a readiness check, and everything pushed
+
+**Why.** Lucas wants to install the dock on another machine and record with a Zelux: "ensure the camera dock repo is up to date and portable".
+
+**Already portable.** Checked, and nothing needed changing:
+- Data goes under the clone (`paths.DATA_ROOT`: `recordings/`, `captures/`, `presets/`).
+- The always-on archive pauses itself when its root (`XSPHERE_DATA_ROOT`, else `D:\xsphere-data`) is absent, and never creates it.
+- The Thorlabs DLLs come from ThorCam's standard folder or `THORLABS_TSI_DLL_DIR`.
+- ffmpeg comes from `XSPHERE_FFMPEG`, PATH, or a winget install. Recording refuses with the fix if none is found.
+- Nothing imports from the parent `xsphere_daq`.
+
+**New.**
+- `camera_dock/check.py` (`python -m camera_dock.check [--no-cameras]`) reports, each missing piece with its fix:
+  - Python, the pip packages and tzdata;
+  - ffmpeg;
+  - the recordings folder and its free space;
+  - the archive root;
+  - the Thorlabs DLL folder, the `thorlabs_tsi_sdk` import, and the Zelux serials attached.
+  - Exit 0 means ready to record. `tests/test_check.py` has 3 tests.
+- `launch_dock.bat`:
+  - takes the cameras as arguments (`launch_dock.bat zelux:12345`);
+  - looks for Python in a `.venv` in the folder first, then Anaconda/Miniconda, then PATH;
+  - refuses to start a second copy on a busy port;
+  - opens the page once the dock answers.
+- `README.md` was rewritten from the old "scaffolding" text. It covers:
+  - install on a new Windows machine: Python, clone with submodules, pip, ThorCam, the Thorlabs Python SDK from the zip inside `Scientific_Camera_Interfaces.zip`, ffmpeg, then the check;
+  - recording with a Zelux, and the files a recording writes;
+  - the environment variables;
+  - the no-login note (`--host 127.0.0.1` on a shared network);
+  - tests and layout.
+- `requirements.txt` points at the SDK steps.
+
+**Committed together with the work that was running on the rig but uncommitted:**
+- the three 11-14 entries below;
+- IDS keep-settings (next entry).
+
+## 2026-12-04 — IDS cameras keep their region, exposure and gain across restarts
+
+**Why.** The IDS uEye / Thorlabs DCx come back from `is_InitCamera` at full frame, 5 ms and gain 0. After every panel restart, scatter (200 µs) and qpdview (ROI [128, 268, 412, 692], 5016 µs, gain 39) had to be set again by hand.
+
+**How.**
+- A driver with `keeps_settings = True` (`drivers/ids.py`; `drivers/sim.py` as the hardware-free stand-in) gets those three saved as the `last` preset (`presets.LAST`, `capture_kept`, `save_last`) whenever one is set.
+- They are put back when the camera opens, after `default` (`CameraSession._restore_kept`).
+- The file is written through a `.part` file and a rename, so a crash never leaves it truncated.
+- It is an ordinary preset, so the camera page lists it.
+
+**Tests.** `tests/test_keep_settings.py`. `conftest.py` gives every test its own presets folder, so sim cameras never write the real one.
+
+**Status.** Built in a separate session's worktree and copied into this checkout. Lucas, 12-04: "Keep it live". At the 12-04 12:16 panel restart both cameras came back as set: scatter 200.25 µs, gain 0, full frame; qpdview ROI [128, 268, 412, 692], 5015.67 µs, gain 39.
+
+## 2026-11-14 (night) — The recorder no longer loses frames at ~241 fps
+
+**Found by the analysis session.** The close-up mp4s at 240.8-241.5 fps had 0.34-0.58 % fewer frames than
+the sidecar (krypton 10, 11, 15, 16 and krypton_ai 7, 11-14), spread through the file, while the stats
+said encoded == captured. Analysis maps decoded frame i to hwclock entry i, so every later frame time was
+off (up to 0.4 s at the end of an 80 s run; the 25 Hz line read 0.4 % high).
+
+- **Cause.** The encoder got `-framerate 241.06` on the input and no output rate. ffmpeg (9.0 here) then
+  snaps a rate just above a "standard" one to it, 240/1 or 120/1, and drops frames to hold it. Measured
+  over 5-420 fps: frames are lost only in 120.2-121.0 and 240.4-242.0 fps (nowhere else, including just
+  below 120 and 240). The five files above are the only recordings on D: in those bands (all 1,277
+  sidecars with a `nominal_fps` checked).
+- **Fix.** `_ffmpeg_cmd` passes the same rate as the output `-r`. Checked at 134 rates for high and
+  lossless (frame counts) and at 7 rates on lossless (every frame identical, in order).
+- **Check.** ffmpeg now reports its counters (`-progress pipe:1`). At the end of each recording the sidecar
+  gets `encoder_frames_out`, `encoder_dup_frames`, `encoder_drop_frames`, and the stats get
+  `frames_in_file`. If the frames written differ from the frames sent, the stats get a `warning` and the
+  sidecar gets `encoder_warning`. The parent panel's record all copies a camera's warning into
+  `acquisition.json`'s warnings.
+- Tests: `test_recorder.py`, a rate near 240/120 keeps every frame (high, lossless), and the old command
+  line's loss is reported. Live after a panel restart.
+
+---
+
+## 2026-11-14 (evening) — The burned-in clock is sized to the frame, in a small corner
+
+**Why.** Lucas, passed on by the analysis session: on the closeup crops used for 241-394 fps (188x80,
+120x56, 184x120 px) the clock covered up to half the image, drop included (krypton runs 8-9). The font
+never went below scale 0.4, so the text was wider than the frame and the dimmed box ran the full width
+and the bottom ~25 rows (31 % of an 80-row crop, 45 % of a 56-row one).
+
+- `imaging.timestamp_layout(w, h, dt)` decides it per frame size, bottom-right:
+  - full date and time at the old size (scale w/1600: unchanged on a 1440x1080 frame, 33 % of the width,
+    3 % of the height), shrunk to stay within 35 % of the width and 5 % of the height, while the glyphs
+    stay 9 px or taller;
+  - otherwise the time alone, `14:30:45.123` (the date is in the file name and the sidecar), as large as
+    those shares allow, never below 5 px glyphs. Lucas's crops now get a 51x8 px box: 2-6 % of the frame;
+  - no clock if even that would cover more than half the width or a fifth of the height (frames under
+    about 100 x 35 px). Every frame's time is in the sidecars anyway.
+- The pad is proportional and the box no longer includes the font's descender space (digits have none).
+- `imaging.timestamp_box(w, h, dt)` gives the rectangle; `StreamRecorder(stamp_box=...)` writes it into the
+  video sidecar as `timestamp_box_xywh` [x, y, w, h] (analysis's suggestion), so the pixels the clock
+  changed can be masked exactly. Inside it pixels are halved and the digits drawn over; outside, nothing
+  is touched (pinned by tests on every size, gray and colour). null = frame too small for a clock.
+- The live preview uses the same function, so small crops look the same on the camera pages and tiles.
+- Tests: `tests/test_timestamp.py` (new) and two sidecar tests in `test_recorder.py`.
+- Takes effect on the live panel after a restart. Recordings made before it keep the old big box.
+
+---
+
+## 2026-11-14 — Record all can target a folder (for the panel's named acquisitions)
+
+The parent panel's record all (`xsphere_daq/acquire.py`) puts every camera and the PicoScope into one
+folder, `<day>\<base>\<N>\cameras\`. Here:
+- `CameraSession.record_start(..., directory=None, stem="")`: the folder (created if missing) and the start
+  of the file name, before the time stamp. The defaults are unchanged: the recordings folder and the model slug.
+- `AllCameras.record_start(..., directory=None)`: with a folder, each file is named
+  `<role>_<camera>_<stamp>`, or `<camera>_<stamp>` with no role, so one folder of several cameras says which
+  file is which. The run records `directory`, which the panel uses to stop only its own record-all.
+- The HTTP routes take neither argument. Only the panel's Python call passes a folder.
+
+---
+
 ## 2026-11-08 — Always-on archive; timelapse all and record all
 
 **Context.** Lucas wants every camera photographed at 1 Hz all the time, as a permanent record that
