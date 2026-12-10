@@ -55,6 +55,8 @@ from .base import Frame
 To8Bit = Callable[[np.ndarray], np.ndarray]
 # Burn an overlay (e.g. a timestamp) onto an 8-bit frame, given its wall time.
 Stamp = Callable[[np.ndarray, datetime], None]
+# Where that overlay sits on a (width, height) frame: (x, y, w, h), or None.
+StampBox = Callable[[int, int, datetime], Optional[tuple]]
 
 # name -> preset. gb_per_hour: one full-frame Zelux at 35 fps on real frames
 # (2026-10-15); darker or smaller frames are much smaller (the DCx: ~0.1 GB/h).
@@ -101,10 +103,23 @@ def video_extension(quality: str) -> str:
 
 
 def _ffmpeg_cmd(ffmpeg: str, quality: str, w: int, h: int, fps: float, path: str) -> list:
+    """The encoder's command line.
+
+    ``-r`` on the OUTPUT matters: left to itself ffmpeg snaps a rate within
+    ~0.5 % of a "standard" one (240, 120, ...) to it, then drops frames to hold
+    that rate. Until 2026-11-14 the close-up at 241 fps lost 0.34-0.58 % of its
+    frames that way, spread through the file, with nothing recorded about which
+    (so frame i in the file was no longer hwclock entry i). With the output rate
+    equal to the input rate, frame i in is frame i out, at every rate.
+    ``-progress`` reports the frames actually written (and any dup/drop), which
+    ``stop_and_encode`` checks against the frames it sent.
+    """
     q = QUALITIES[quality]
+    rate = f"{fps:.6g}"
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostats", "-y",
+           "-progress", "pipe:1",
            "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{w}x{h}",
-           "-framerate", f"{fps:.6g}", "-i", "pipe:0"]
+           "-framerate", rate, "-i", "pipe:0", "-r", rate]
     if q["codec"] == "ffv1":
         cmd += ["-c:v", "ffv1", "-level", "3", "-g", "1", "-slices", "24",
                 "-threads", "8", "-pix_fmt", "gray"]
@@ -125,6 +140,7 @@ class StreamRecorder:
                  quality: str = DEFAULT_QUALITY,
                  stamp: Optional[Stamp] = None,
                  clock: Optional[Callable[[], datetime]] = None,
+                 stamp_box: Optional[StampBox] = None,
                  max_frames: int = 0,             # 0 = unlimited
                  max_seconds: float = 0.0,        # 0 = unlimited
                  queue_seconds: float = QUEUE_SECONDS,
@@ -145,6 +161,7 @@ class StreamRecorder:
         self.limit_reached = False
         self.stop_reason: Optional[str] = None
         self._to8, self._stamp, self._clock = to_8bit, stamp, clock
+        self._stamp_box = stamp_box
 
         free = self._disk_free()
         if free is not None and free < self.min_free_bytes:
@@ -171,6 +188,8 @@ class StreamRecorder:
         self._closed = False
 
         self._proc: Optional[subprocess.Popen] = None
+        self._progress: dict = {}           # ffmpeg's last -progress block
+        self._progress_thread: Optional[threading.Thread] = None
         self._stderr = collections.deque(maxlen=20)
         self._error: Optional[str] = None
         self._thread = threading.Thread(target=self._encode_loop, name="encoder",
@@ -282,14 +301,49 @@ class StreamRecorder:
             flags = subprocess.BELOW_NORMAL_PRIORITY_CLASS | subprocess.CREATE_NO_WINDOW
         self._proc = subprocess.Popen(
             _ffmpeg_cmd(self.ffmpeg, self.quality, w, h, self.fps, self.path),
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             creationflags=flags)
         threading.Thread(target=self._drain_stderr, args=(self._proc,),
                          name="encoder-log", daemon=True).start()
+        self._progress_thread = threading.Thread(
+            target=self._drain_progress, args=(self._proc,),
+            name="encoder-progress", daemon=True)
+        self._progress_thread.start()
 
     def _drain_stderr(self, proc: subprocess.Popen) -> None:
         for line in proc.stderr:
             self._stderr.append(line.decode("utf-8", "replace").strip())
+
+    def _drain_progress(self, proc: subprocess.Popen) -> None:
+        """Keep ffmpeg's frame/dup/drop counters (``-progress pipe:1``)."""
+        for line in proc.stdout:
+            key, sep, value = line.decode("ascii", "replace").strip().partition("=")
+            if sep and key in ("frame", "dup_frames", "drop_frames"):
+                try:
+                    self._progress[key] = int(value)
+                except ValueError:
+                    pass
+
+    def _frame_check(self, sent: int) -> tuple[dict, Optional[str]]:
+        """What ffmpeg says it wrote, against the frames it was sent.
+
+        Returns (sidecar fields, warning or None). A mismatch means the file's
+        frame i is no longer the sidecar's entry i; it should not happen since
+        the output rate is pinned, so it is reported loudly if it ever does.
+        """
+        p = dict(self._progress)
+        out = p.get("frame")
+        if out is None:
+            return {}, None
+        info = {"encoder_frames_out": out,
+                "encoder_dup_frames": p.get("dup_frames", 0),
+                "encoder_drop_frames": p.get("drop_frames", 0)}
+        if out == sent:
+            return info, None
+        return info, (f"the encoder wrote {out} frames of the {sent} it was sent "
+                      f"(dropped {info['encoder_drop_frames']}, duplicated "
+                      f"{info['encoder_dup_frames']}): frames in the file no longer "
+                      f"match the sidecar's per-frame times one to one")
 
     def _fail(self, msg: str) -> None:
         self._error = msg
@@ -306,6 +360,22 @@ class StreamRecorder:
         self._disk_free_bytes = free
         if free is not None and free < self.min_free_bytes and not self.limit_reached:
             self._end(f"disk nearly full ({free / 1e9:.1f} GB left)")
+
+    def _stamp_info(self, w: int, h: int) -> dict:
+        """The burned-in clock's rectangle, for the sidecar: analysis masks it.
+
+        ``timestamp_box_xywh`` is [x, y, width, height] in the video's pixels
+        (top-left origin); inside it every pixel was halved and the digits
+        drawn over. null: the frame was too small for a clock. Absent: the
+        recorder drew no clock, or was not told where it goes.
+        """
+        if self._stamp is None or self._stamp_box is None or self._t0_wall is None:
+            return {}
+        try:
+            box = self._stamp_box(w, h, self._t0_wall)
+        except Exception:
+            return {}
+        return {"timestamp_box_xywh": [int(v) for v in box] if box else None}
 
     # --- finish (session's encode thread; never the capture path) ---------
     def stop_and_encode(self, path: Optional[str] = None, fps: Optional[float] = None,
@@ -338,9 +408,12 @@ class StreamRecorder:
                 rc = self._proc.wait()
             if rc != 0 and self._error is None:
                 self._error = f"ffmpeg exited {rc}: {' | '.join(self._stderr)}"
+            if self._progress_thread is not None:
+                self._progress_thread.join(timeout=5.0)   # EOF follows the exit
 
-        n = self._written                       # frames actually in the file
+        n = self._written                       # frames sent to the encoder
         ok = n > 0 and os.path.exists(self.path)
+        frame_info, frame_warning = self._frame_check(n) if ok else ({}, None)
         sidecar = None
         if ok:
             h, w = self._shape
@@ -352,6 +425,9 @@ class StreamRecorder:
                     **({"encoder_error": self._error} if self._error else {}),
                     **({"dropped_sw_times": self._drop_times[:10000]}
                        if self._drop_times else {}),
+                    **self._stamp_info(w, h),
+                    **frame_info,
+                    **({"encoder_warning": frame_warning} if frame_warning else {}),
                     **(extra or {})}
             sidecar = metadata.write_sidecars(
                 self.path, t_sw=self._times[:n], hw_counts=self._hw_counts[:n],
@@ -373,6 +449,10 @@ class StreamRecorder:
             "encode_seconds": round(perf_counter() - t0, 3),
             "bytes": size,
         }
+        if "encoder_frames_out" in frame_info:
+            out["frames_in_file"] = frame_info["encoder_frames_out"]
+        if frame_warning:
+            out["warning"] = frame_warning
         if self.stop_reason:
             out["stop_reason"] = self.stop_reason
         if self._error:

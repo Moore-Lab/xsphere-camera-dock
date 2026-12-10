@@ -294,6 +294,11 @@ class IDSCamera(CameraDriver):
     attached, an unqualified open is refused rather than guessed.
     """
 
+    # is_InitCamera brings the camera up at its defaults (full frame, gain 0),
+    # so the dock session saves the region, exposure and gain whenever they are
+    # set and puts them back at every open (presets.LAST).
+    keeps_settings = True
+
     def __init__(self, serial: Optional[str] = None) -> None:
         super().__init__()
         self.serial = serial

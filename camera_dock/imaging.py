@@ -112,28 +112,98 @@ def format_timestamp(dt: datetime) -> str:
             + (f" {tz}" if tz else ""))
 
 
+def format_time_only(dt: datetime) -> str:
+    """e.g. ``14:30:45.123``: the stamp a small frame has room for."""
+    return dt.strftime("%H:%M:%S.") + f"{dt.microsecond // 1000:03d}"
+
+
+# The burned-in clock is sized to the frame it sits on, in its bottom-right
+# corner. Before 2026-11-14 its font never went below a fixed size, so on the
+# small closeup crops used for 240-390 fps (e.g. 188x80, 120x56) the box ran the
+# full width and covered a third to a half of the image, drop included.
+_STAMP_FONT = cv2.FONT_HERSHEY_SIMPLEX
+_STAMP_CAP_PX = 22.0         # Hershey simplex glyph height at scale 1
+STAMP_WIDTH_SHARE = 0.35     # the box aims at no more than this share of the width
+STAMP_HEIGHT_SHARE = 0.05    # ... and of the height
+STAMP_DATE_MIN_PX = 9        # the date is kept only while its glyphs are this tall
+STAMP_MIN_PX = 5             # the smallest glyphs still read by eye
+STAMP_MAX_WIDTH_SHARE = 0.5  # rather than cover more than this, no stamp at all
+STAMP_MAX_HEIGHT_SHARE = 0.2
+
+
+def _stamp_box_size(text: str, fs: float) -> tuple[int, int, int, int]:
+    """(box width, box height, pad, thickness) for ``text`` at scale ``fs``."""
+    th = max(1, int(round(fs * 2)))
+    (tw, tht), _ = cv2.getTextSize(text, _STAMP_FONT, fs, th)
+    pad = max(1, int(0.3 * tht))
+    return tw + 2 * pad, tht + 2 * pad, pad, th
+
+
+def timestamp_layout(w: int, h: int, dt: datetime):
+    """How the clock goes on a ``w`` x ``h`` frame, or None if it does not fit.
+
+    Returns ``(text, scale, thickness, pad, (x, y, box_w, box_h))``; the box is
+    the bottom-right rectangle that is dimmed and drawn in, and nothing outside
+    it is touched. The rules, in order:
+
+    * full date and time (``2026-11-14 14:30:45.123 EST``) at the old size
+      (scale w/1600), shrunk if needed to stay within 35 % of the width and 5 %
+      of the height, as long as the glyphs stay 9 px or taller;
+    * otherwise the time alone (``14:30:45.123``; the date is in the file name
+      and sidecar), as large as those shares allow, never below 5 px glyphs;
+    * no stamp if even that would cover more than half the width or a fifth of
+      the height (a frame under ~100 x 35 px): the sidecar has every frame's time.
+    """
+    def fit(text: str, cap: float) -> float:
+        unit_w = cv2.getTextSize(text, _STAMP_FONT, 1.0, 1)[0][0]
+        per_fs_w = unit_w + 0.6 * _STAMP_CAP_PX     # text plus both pads, per unit scale
+        per_fs_h = 1.6 * _STAMP_CAP_PX
+        return min(cap, STAMP_WIDTH_SHARE * w / per_fs_w, STAMP_HEIGHT_SHARE * h / per_fs_h)
+
+    text = format_timestamp(dt)
+    fs = fit(text, w / 1600.0)
+    if fs * _STAMP_CAP_PX < STAMP_DATE_MIN_PX:
+        text = format_time_only(dt)
+        fs = max(fit(text, float("inf")), STAMP_MIN_PX / _STAMP_CAP_PX)
+    bw, bh, pad, th = _stamp_box_size(text, fs)
+    if bw > STAMP_MAX_WIDTH_SHARE * w or bh > STAMP_MAX_HEIGHT_SHARE * h:
+        return None
+    return text, fs, th, pad, (w - bw, h - bh, bw, bh)
+
+
+def timestamp_box(w: int, h: int, dt: datetime) -> Optional[tuple[int, int, int, int]]:
+    """The (x, y, width, height) rectangle the clock occupies on a ``w`` x ``h``
+    frame (None: no clock on frames that small). Written into each recording's
+    sidecar so analysis can mask exactly the pixels the clock changed."""
+    lay = timestamp_layout(w, h, dt)
+    return lay[4] if lay else None
+
+
 def draw_timestamp(bgr: np.ndarray, dt: datetime, *, scale: float | None = None) -> np.ndarray:
     """Burn a New-Haven timestamp into the bottom-right of a BGR image (mutates it).
 
     Used both for the live preview and, as frames are recorded, for each one —
-    so the date/time is permanently in the movie. Font scales with frame width.
+    so the time is permanently in the movie. Sized to the frame, in a small
+    corner box (see ``timestamp_layout``); frames too small for it get none.
     Also takes a single-channel uint8 frame (the recorder's), drawn in white.
     Only the box under the text is dimmed: blending a copy of the whole frame
     cost a full-frame copy per frame, per camera, on the recording path.
+    ``scale`` forces the full stamp at that font scale, ignoring the shares.
     """
-    text = format_timestamp(dt)
     h, w = bgr.shape[:2]
-    fs = scale if scale is not None else max(0.4, w / 1600.0)
-    th = max(1, int(round(fs * 2)))
-    (tw, tht), base = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, fs, th)
-    pad = 6
-    x = max(0, w - tw - 2 * pad)
-    y = h - pad
-    box = bgr[max(0, y - tht - base - pad):h, x:w]
+    if scale is not None:
+        text = format_timestamp(dt)
+        bw, bh, pad, th = _stamp_box_size(text, scale)
+        fs, (x, y) = scale, (max(0, w - bw), max(0, h - bh))
+    else:
+        lay = timestamp_layout(w, h, dt)
+        if lay is None:
+            return bgr
+        text, fs, th, pad, (x, y, bw, bh) = lay
+    box = bgr[y:h, x:w]
     np.right_shift(box, 1, out=box)            # 50 % toward black, as before
     color = (0, 255, 0) if bgr.ndim == 3 else 255
-    cv2.putText(bgr, text, (x + pad, y - base), cv2.FONT_HERSHEY_SIMPLEX, fs,
-                color, th, cv2.LINE_AA)
+    cv2.putText(bgr, text, (x + pad, h - pad), _STAMP_FONT, fs, color, th, cv2.LINE_AA)
     return bgr
 
 

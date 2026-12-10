@@ -91,6 +91,83 @@ def test_lossless_is_exact_apart_from_the_timestamp(tmp_path):
     assert np.array_equal(cv2.cvtColor(got[0], cv2.COLOR_BGR2GRAY)[top], src[top])
 
 
+@pytest.mark.parametrize("fps", [241.1, 240.9, 120.4, 239.3])
+@pytest.mark.parametrize("quality", ["high", "lossless"])
+def test_a_rate_near_a_standard_one_keeps_every_frame(tmp_path, fps, quality):
+    """ffmpeg snaps a rate within ~0.5 % of 240 (120, ...) to it and drops frames
+    to hold it unless the output rate is pinned: the close-up at 241 fps lost
+    0.34-0.58 % of its frames that way until 2026-11-14. 300 frames: they are
+    submitted at once, and the queue holds 3 s of them."""
+    n = 300
+    path = str(tmp_path / ("near" + video_extension(quality)))
+    rec = StreamRecorder(path, fps, to8, quality=quality)
+    t0 = time.perf_counter()
+    for i, f in enumerate(frames(n, 64, 48)):
+        rec.submit(f, i, t0 + i / fps)
+    stats = rec.stop_and_encode()
+    assert stats["encoded"] == n and stats["frames_in_file"] == n
+    assert "warning" not in stats
+    assert len(read_back(path)) == n
+    side = json.load(open(stats["sidecar"]))
+    assert side["encoder_frames_out"] == n == side["n_frames"]
+    assert side["encoder_drop_frames"] == 0 and side["encoder_dup_frames"] == 0
+
+
+def test_an_encoder_that_loses_frames_says_so(tmp_path, monkeypatch):
+    """The old command line (no output rate) at 241.1 fps: the loss must show up
+    in the stats and the sidecar instead of passing silently."""
+    from camera_dock import recorder as recmod
+    real = recmod._ffmpeg_cmd
+
+    def old_cmd(*a):
+        cmd = real(*a)
+        i = cmd.index("-r")
+        return cmd[:i] + cmd[i + 2:]
+
+    monkeypatch.setattr(recmod, "_ffmpeg_cmd", old_cmd)
+    n, fps = 600, 241.1
+    rec = StreamRecorder(str(tmp_path / "lossy.mp4"), fps, to8, quality="high")
+    t0 = time.perf_counter()
+    for i, f in enumerate(frames(n, 64, 48)):
+        rec.submit(f, i, t0 + i / fps)
+    stats = rec.stop_and_encode()
+    assert stats["ok"] and stats["encoded"] == n
+    assert stats["frames_in_file"] < n and "warning" in stats
+    side = json.load(open(stats["sidecar"]))
+    assert side["encoder_frames_out"] == stats["frames_in_file"]
+    assert side["encoder_drop_frames"] == n - stats["frames_in_file"]
+    assert "encoder_warning" in side
+
+
+def test_the_sidecar_says_where_the_clock_was_drawn(tmp_path):
+    """A small closeup crop: the clock takes a small corner, the sidecar gives
+    its rectangle, and every pixel outside it is exactly the camera's."""
+    w, h = 188, 80
+    rec, path = record(tmp_path, "lossless", n=5, w=w, h=h,
+                       stamp_box=imaging.timestamp_box)
+    stats = rec.stop_and_encode()
+    side = json.load(open(stats["sidecar"]))
+    x, y, bw, bh = side["timestamp_box_xywh"]
+    assert (x + bw, y + bh) == (w, h) and bw <= w // 2 and bh <= h // 5
+    got = cv2.cvtColor(read_back(path)[0], cv2.COLOR_BGR2GRAY)
+    src = to8(next(iter(frames(1, w, h))).data)
+    outside = np.ones((h, w), bool)
+    outside[y:, x:] = False
+    assert np.array_equal(got[outside], src[outside])
+    assert not np.array_equal(got[~outside], src[~outside])
+
+
+def test_no_clock_box_key_without_a_clock(tmp_path):
+    path = str(tmp_path / "plain.mp4")
+    rec = StreamRecorder(path, FPS, to8, quality="compact",
+                         stamp_box=imaging.timestamp_box)
+    t0 = time.perf_counter()
+    for i, f in enumerate(frames(5)):
+        rec.submit(f, i, t0 + i / FPS)
+    side = json.load(open(rec.stop_and_encode()["sidecar"]))
+    assert "timestamp_box_xywh" not in side
+
+
 def test_odd_frame_sizes_are_padded_not_refused(tmp_path):
     rec, path = record(tmp_path, "standard", n=10, w=321, h=241)
     stats = rec.stop_and_encode()

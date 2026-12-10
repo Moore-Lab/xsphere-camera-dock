@@ -17,3 +17,15 @@ if ROOT not in sys.path:
 # D:\xsphere-data. Tests that write archives pass their own tmp root as well.
 os.environ["XSPHERE_DATA_ROOT"] = _DATA = tempfile.mkdtemp(prefix="xsphere-data-test-")
 atexit.register(shutil.rmtree, _DATA, ignore_errors=True)
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _presets_in_tmp(tmp_path_factory, monkeypatch):
+    """Sim cameras keep their settings in the "last" preset (presets.LAST), so
+    every test that sets an exposure would otherwise write the dock's real
+    presets folder. Each test gets an empty one of its own."""
+    from camera_dock import presets
+    d = str(tmp_path_factory.mktemp("presets"))
+    monkeypatch.setattr(presets, "_dir", lambda: d)

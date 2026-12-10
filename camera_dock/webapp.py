@@ -323,6 +323,14 @@ class CameraSession:
         self.status_roi: Optional[tuple] = None       # sensor (x, y, w, h)
         self._sat_max = 255
 
+        # A camera that forgets its settings when opened (the driver's
+        # keeps_settings: the IDS uEye / DCx) gets its region, exposure and gain
+        # back from the "last" preset at every start; every write saves them
+        # (presets.LAST). A Zelux keeps its ROI on the camera and does not.
+        self.keeps_settings = bool(getattr(camera, "keeps_settings", False))
+        self._kept: Optional[dict] = None    # what the last-preset file holds
+        self.restored: Optional[dict] = None  # what the last start() put back
+
     # --- lifecycle ---------------------------------------------------------
     def start(self) -> None:
         """Connect + start streaming. Idempotent; never raises (ok/error)."""
@@ -347,6 +355,7 @@ class CameraSession:
                         presets.apply(self.camera, presets.load(self.name, "default"))
                 except Exception:
                     pass
+                self._restore_kept()      # after default: the last settings win
                 self.engine.start()
                 self._refresh_caches()
                 self.ok = True
@@ -380,6 +389,54 @@ class CameraSession:
                 self.camera.set_exposure(min(5000.0, eh))
         except Exception:
             pass
+
+    def _restore_kept(self) -> None:
+        """Put back the region, exposure and gain this camera last ran with.
+
+        Runs before engine.start, so an ROI applies without a region-change
+        cycle (and on the uEye, starting capture re-applies the exposure against
+        the new frame-time range). Key by key and best effort (presets.apply).
+        It never saves: a restore that partly fails must not overwrite what was
+        kept; the next write saves what the camera really has.
+        """
+        self.restored = None
+        if not self.keeps_settings:
+            return
+        kept = presets.load_last(self.name)
+        if not kept:
+            return
+        try:
+            presets.apply(self.camera, kept)
+        except Exception as exc:
+            print(f"[{self.name}] could not restore its last settings: {exc}",
+                  flush=True)
+            return
+        self._kept = {k: kept[k] for k in presets.KEPT if k in kept}
+        self.restored = dict(self._kept, saved=kept.get("saved"))
+        print(f"[{self.name}] restored its last settings "
+              f"(saved {kept.get('saved') or '?'}): "
+              + ", ".join(f"{k} {self._kept[k]}" for k in self._kept), flush=True)
+
+    def remember_settings(self) -> None:
+        """Save the region, exposure and gain after a write (keeps_settings only)."""
+        with self.lock:
+            self._remember_locked()
+
+    def _remember_locked(self) -> None:
+        """Caller holds the lock. Reads the settings back from the camera and
+        writes the "last" preset when they changed. Never raises: a failed save
+        is printed, and the write it follows still stands."""
+        if not self.keeps_settings or not self.ok:
+            return
+        try:
+            now = presets.capture_kept(self.camera, has_roi=self.has_roi)
+            if not now or now == self._kept:
+                return
+            presets.save_last(self.name, dict(
+                now, saved=datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+            self._kept = now
+        except Exception as exc:
+            print(f"[{self.name}] could not save its settings: {exc}", flush=True)
 
     def _refresh_caches(self) -> None:
         try:
@@ -579,6 +636,9 @@ class CameraSession:
              "acquisition_fps": round(self.engine.acquisition_fps, 1),
              "acquisition_errors": self.engine.error_count,
              "orientation": self.engine.orientation.as_dict()}
+        if self.keeps_settings:
+            # What the last start put back from the "last" preset (None: nothing).
+            d["restored_settings"] = self.restored
         if self.ok:
             try:
                 di = self.camera.device_info
@@ -643,6 +703,7 @@ class CameraSession:
                 # fresh ranges.
                 self.engine.start()
             self._refresh_caches()
+            self._remember_locked()
             out = {"capabilities": self.capabilities()}
             out["roi"] = out["capabilities"].get("roi")
             out["image_size"] = out["capabilities"].get("image_size")
@@ -683,8 +744,15 @@ class CameraSession:
 
     # --- recording -----------------------------------------------------------
     def record_start(self, max_seconds: float = 0.0, max_frames: int = 0,
-                     quality: str = DEFAULT_QUALITY) -> dict:
+                     quality: str = DEFAULT_QUALITY, directory: Optional[str] = None,
+                     stem: str = "") -> dict:
         """Start a streaming recording (encoded as it is captured; recorder.py).
+
+        ``directory``: where the file goes (created if missing); default the
+        dock's recordings folder. ``stem``: what the file name starts with,
+        before the time stamp; default the camera model's slug. Both are for a
+        caller that files a recording with others (the panel's named
+        acquisitions); the HTTP routes never pass them.
 
         Raises ValueError for an unknown quality, RuntimeError when it cannot
         record at all (no ffmpeg, disk nearly full).
@@ -697,10 +765,14 @@ class CameraSession:
                 raise _Conflict("camera not connected")
             if self.rec_state != "idle":
                 raise _Conflict(f"recorder is {self.rec_state}")
-            rec_dir = data_dir("recordings")
+            if directory:
+                rec_dir = os.path.abspath(directory)
+                os.makedirs(rec_dir, exist_ok=True)
+            else:
+                rec_dir = data_dir("recordings")
+            stem = _clean_tag(stem) or _slug(self.camera.device_info)
             path = os.path.join(rec_dir, datetime.now().strftime(
-                f"{_slug(self.camera.device_info)}_%Y%m%d_%H%M%S_%f")
-                + video_extension(quality))
+                f"{stem}_%Y%m%d_%H%M%S_%f") + video_extension(quality))
             # The container's frame rate is fixed when the file opens, so it is
             # the rate measured now; the sidecar keeps every frame's real time.
             try:
@@ -709,6 +781,7 @@ class CameraSession:
                 fps = 30.0
             rec = StreamRecorder(path, float(fps or 30.0), self.to8, quality=quality,
                                  stamp=imaging.draw_timestamp, clock=imaging.eastern_now,
+                                 stamp_box=imaging.timestamp_box,
                                  max_seconds=max_seconds, max_frames=max_frames)
             try:
                 self.recorder = rec
@@ -910,6 +983,7 @@ class CameraSession:
             self.change_region(lambda: self.camera.set_roi(x, y, w, h))
         else:
             self._refresh_caches()
+        self.remember_settings()
         return {"loaded": name, "settings": settings}
 
     def list_presets(self) -> list:
@@ -1179,7 +1253,16 @@ class AllCameras:
         return bool(run and s.rec_state == "recording"
                     and run["cameras"].get(s.name) == s.rec_path)
 
-    def record_start(self, max_seconds: float = 0.0, quality: str = DEFAULT_QUALITY) -> dict:
+    def record_start(self, max_seconds: float = 0.0, quality: str = DEFAULT_QUALITY,
+                     directory: Optional[str] = None) -> dict:
+        """Record every connected camera at once.
+
+        ``directory``: put every file there, each named
+        ``<role>_<camera>_<time stamp>`` (``<camera>_...`` without a role) so
+        one folder of several cameras says which file is which. Default: each
+        camera's usual file in the dock's recordings folder. For the panel's
+        named acquisitions; the HTTP route does not take it.
+        """
         if quality not in QUALITIES:
             raise ValueError(f"unknown quality '{quality}' (choose from {', '.join(QUALITIES)})")
         max_seconds = float(max_seconds or 0.0)
@@ -1195,14 +1278,21 @@ class AllCameras:
                     skipped.append(s.name)
                     continue
                 try:
-                    started[s.name] = s.record_start(max_seconds, 0, quality)["path"]
+                    if directory:
+                        role = self._role(s.name)
+                        stem = f"{role}_{s.name}" if role else s.name
+                        started[s.name] = s.record_start(max_seconds, 0, quality,
+                                                         directory=directory,
+                                                         stem=stem)["path"]
+                    else:
+                        started[s.name] = s.record_start(max_seconds, 0, quality)["path"]
                 except _Conflict as exc:
                     busy[s.name] = str(exc)
                 except Exception as exc:
                     failed[s.name] = str(exc)
             if started:
                 self.rec = {"cameras": started, "quality": quality,
-                            "max_seconds": max_seconds,
+                            "max_seconds": max_seconds, "directory": directory,
                             "started": datetime.now().isoformat(timespec="seconds"),
                             "started_unix": time.time()}
         return {"started": list(started), "busy": busy, "failed": failed,
@@ -1420,6 +1510,8 @@ def create_app(sessions: dict, *, manage_lifecycle: bool = True,
         sg = result.side_effects.get("gain")
         if sg and sg.get("value") is not None:
             s.status_gain = sg["value"]
+        # Any control: an fps or pixel-clock change can move the exposure too.
+        s.remember_settings()
         return {"control": ctl, **result.as_dict()}
 
     @app.get("/cam/{name}/control/{ctl}")
@@ -1436,6 +1528,7 @@ def create_app(sessions: dict, *, manage_lifecycle: bool = True,
             raise HTTPException(409, "stop recording before auto-exposure")
         exp = imaging.auto_expose(s.camera, s.grab_fresh)
         s.status_exposure_us = exp
+        s.remember_settings()
         return {"exposure": exp}
 
     # --- geometry ---

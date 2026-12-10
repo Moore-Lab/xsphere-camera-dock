@@ -9,13 +9,20 @@ for any camera and is reused by the web app (and the DAQ).
 Presets are stored as ``presets/<camera>__<name>.json`` under the working directory.
 A preset named ``default`` is auto-applied when a camera session starts, so the rig
 comes up configured.
+
+A preset named ``last`` (:data:`LAST`) is written by the dock itself, for cameras
+that forget their settings when they are opened (the driver says so with
+``keeps_settings = True``; the IDS uEye / Thorlabs DCx come back at full frame,
+5 ms and gain 0). Every time the region, exposure or gain is set, those three are
+saved there; when the camera opens again they are put back, after ``default``.
+It is an ordinary preset file, so the camera page lists it and can load it.
 """
 
 from __future__ import annotations
 
 import json
 import os
-from typing import List
+from typing import List, Optional
 
 from .paths import data_dir
 
@@ -133,3 +140,56 @@ def list_presets(camera_name: str) -> List[str]:
         return []
     return sorted(f[len(prefix):-5] for f in names
                   if f.startswith(prefix) and f.endswith(".json"))
+
+
+# --- the settings a camera last ran with (kept across restarts) -----------------
+LAST = "last"
+KEPT = ("roi", "exposure", "gain")
+
+
+def capture_kept(camera, *, has_roi: bool) -> dict:
+    """The kept settings as the camera reports them now: ROI (sensor x, y, w, h;
+    only if the camera has one), exposure (us) and gain. A setting the camera
+    cannot report is left out, so it is never saved as a made-up value."""
+    s: dict = {}
+    if has_roi:
+        try:
+            s["roi"] = [int(v) for v in camera.get_roi()]
+        except Exception:
+            pass
+    for name in ("exposure", "gain"):
+        try:
+            v = camera.get(name)
+        except Exception:
+            continue
+        if v.ok and v.value is not None:
+            s[name] = float(v.value)
+    return s
+
+
+def save_last(camera_name: str, settings: dict) -> str:
+    """Write the ``last`` preset. Through a ``.part`` file and a rename, so a
+    crash mid-write leaves the previous file, never a truncated one."""
+    path = _path(camera_name, LAST)
+    tmp = path + ".part"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(settings, f, indent=2)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def load_last(camera_name: str) -> Optional[dict]:
+    """The ``last`` preset, or None if there is none or it cannot be read."""
+    try:
+        with open(_path(camera_name, LAST)) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return d if isinstance(d, dict) else None

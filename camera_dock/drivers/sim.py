@@ -24,6 +24,11 @@ _BASE_FPS_FULL = 35.0          # full-frame max rate; scales with 1/area like US
 
 
 class SimCamera(CameraDriver):
+    # Like the uEye, a new SimCamera starts at its defaults, so the session keeps
+    # its region, exposure and gain across restarts (presets.LAST). This is the
+    # hardware-free stand-in for that path.
+    keeps_settings = True
+
     def __init__(self, serial: Optional[str] = None) -> None:
         super().__init__()
         self.serial = serial or "SIM0001"
