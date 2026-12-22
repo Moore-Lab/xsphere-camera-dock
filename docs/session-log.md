@@ -27,7 +27,7 @@ Also:
 - `detect()` and `start_all()` no longer load the Thorlabs SDK in the server when Zeluxes are isolated;
 - a camera's `/info` gives its process id (`process`).
 
-**Tested on simulated cameras only; not yet on a real Zelux.**
+**Tested on simulated cameras first.**
 - `tests/test_isolated.py`, real worker processes with injected faults: a hang in a frame grab, a hang in
   a request, a crash, no frames, a refused open, the server killed. One bad camera leaves the other at its
   rate and the web API answering.
@@ -41,7 +41,11 @@ Also:
   in 0.1 s, the other five streams went on, Connect brought it back, and killing the server left no
   camera process behind.
 
-**Still to do.** Try it on a real Zelux, including several workers opening while others stream.
+**On the rig since 11:59.** Four Zeluxes (32943, 29559, 35969 and 39311) in four processes, beside two IDS cameras.
+They opened one after another at the start. Over the next 11 minutes each Zelux averaged 30.0 fps with no errors and
+no restart, using about a quarter of a core and 200 to 255 MB each.
+
+**Not seen yet.** A real Zelux hanging and being cut off.
 
 ## 2026-12-10 — Portable: a new-machine install, a readiness check, and everything pushed
 
