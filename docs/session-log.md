@@ -13,6 +13,36 @@ See the [README](../README.md) for this repo's roadmap.
 
 ---
 
+## 2026-12-22 — Each Zelux in a process of its own
+
+**Why.** Lucas: "Have we not found a way to have six cameras without them crashing?" One Zelux whose SDK
+call never returned stopped every Zelux and hung the server's shutdown, because they shared one SDK
+and one lock in one process.
+
+**What.** `drivers/isolated.py` stands in for the driver, `drivers/worker.py` runs it in its own process,
+and `drivers/ring.py` carries the frames in shared memory. A camera that stops answering is cut off
+within about 10 s, its recording is saved, and Connect starts it again. Design and limits: DESIGN.md §3a.
+Also:
+- `engine.acquisition_fps` reads 0 once frames stop, instead of keeping its last value;
+- `detect()` and `start_all()` no longer load the Thorlabs SDK in the server when Zeluxes are isolated;
+- a camera's `/info` gives its process id (`process`).
+
+**Tested on simulated cameras only; not yet on a real Zelux.**
+- `tests/test_isolated.py`, real worker processes with injected faults: a hang in a frame grab, a hang in
+  a request, a crash, no frames, a refused open, the server killed. One bad camera leaves the other at its
+  rate and the web API answering.
+- The older tests pass, also with every simulated camera isolated (`CAMERA_DOCK_ISOLATE=sim`), apart from
+  one that patches the in-process driver and cannot apply there.
+- Load, 1440x1080 16-bit: four at 30 fps, and one 1304x420 at 241 fps with three at 30 fps. No frame
+  missing, 1 to 2 ms from worker to server (4 ms at worst), about 120 MB of memory per worker. Six at
+  30 fps also hold 30.0 fps each. (The plain `sim` camera reaches only 15 fps alone, 9 fps with six,
+  isolated or not: it draws its picture slowly.)
+- A real server with six simulated cameras and six open streams: one camera's process killed was noticed
+  in 0.1 s, the other five streams went on, Connect brought it back, and killing the server left no
+  camera process behind.
+
+**Still to do.** Try it on a real Zelux, including several workers opening while others stream.
+
 ## 2026-12-10 — Portable: a new-machine install, a readiness check, and everything pushed
 
 **Why.** Lucas wants to install the dock on another machine and record with a Zelux: "ensure the camera dock repo is up to date and portable".

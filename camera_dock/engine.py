@@ -57,6 +57,7 @@ class AcquisitionEngine:
         self._sink: Optional[Sink] = None
 
         self._acq_fps = 0.0
+        self._t_frame = 0.0            # when the last frame arrived (or start)
         self._errors = 0
 
     # --- lifecycle ---------------------------------------------------------
@@ -67,6 +68,7 @@ class AcquisitionEngine:
         if self._thread is not None and self._thread.is_alive():
             raise RuntimeError("previous acquisition thread still alive")
         self._cam.start(max_throughput=True)
+        self._t_frame = perf_counter()
         self._running = True
         self._thread = threading.Thread(target=self._loop, name="acquisition", daemon=True)
         self._thread.start()
@@ -132,6 +134,7 @@ class AcquisitionEngine:
                 if self._sink is not None and gen == self._orient_gen:
                     self._sink(frame, index, t)
 
+            self._t_frame = perf_counter()
             window_n += 1
             dt = t - window_t0
             if dt >= 0.5:
@@ -147,8 +150,16 @@ class AcquisitionEngine:
     @property
     def acquisition_fps(self) -> float:
         """Measured true acquisition rate (from host-side frame deltas — the
-        SDK's own measurement returns 0.0 on some units)."""
-        return self._acq_fps
+        SDK's own measurement returns 0.0 on some units).
+
+        0 once frames stop coming (none for 2 s, or three frame periods if that
+        is longer). It used to keep its last value, so a frozen camera went on
+        reading 30 fps."""
+        fps = self._acq_fps
+        if self._running and fps > 0 and (
+                perf_counter() - self._t_frame > max(2.0, 3.0 / fps)):
+            return 0.0
+        return fps
 
     @property
     def error_count(self) -> int:

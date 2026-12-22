@@ -189,6 +189,40 @@ Lifecycle: `connect()` / `disconnect()` / `is_connected` / `device_info` / `bit_
   correction, LED. Trigger modes deferred (SW-triggered pinned). All scalar controls on the Zelux
   are live-settable while armed — no disarm-wrapper machinery.
 
+## 3a. One process per Zelux (`drivers/isolated.py`, `worker.py`, `ring.py`), 2026-12-22
+
+**Why.** The Thorlabs SDK allows one instance per process and is not concurrency-safe, so all the
+Zeluxes in the panel shared one SDK behind one lock (`tsi.py`). A native call that never returned
+kept that lock: every Zelux stopped, request threads piled up behind it, and shutdown hung (rig,
+2026-11-27 and 2026-12-10).
+
+**What.** `make_camera("zelux:SERIAL")` returns an `IsolatedCamera`: the same `CameraDriver`
+interface, with the real driver (`make_local`) running in its own process, with its own SDK and lock.
+The session, engine, recorder and archive did not change. `CAMERA_DOCK_ISOLATE` lists the drivers run
+this way: default `zelux`, `none` for the old behaviour, `sim` for trying it without hardware. IDS
+cameras stay in the server's process.
+
+- **Frames** go through a ring in shared memory. The worker waits when it is full rather than
+  overwrite, so nothing is lost there; a stalled server backs up into the SDK's queue and shows as a
+  gap in `hw_count`, as before. `t_sw` is taken in the worker; on Windows every process reads the same
+  `perf_counter`, and an offset is measured at connect in case one does not.
+- **Everything else** is one request at a time over a private pipe, each with a time limit.
+- **Cut off** (`_lose`): a request unanswered past its limit (5 s; 10 s for start, stop and geometry;
+  30 s to open), the frame loop standing still for 10 s (it turns at least every 2 s, frames or not), or
+  the process ending. The worker is asked to close and is killed after 7 s. The session goes `ok=False`
+  with the reason, its streams end, and a running recording is saved with its sidecar. **Connect**
+  starts a new worker.
+- **Not cut off:** a camera that answers but sends no frames. That is the wedge a USB replug or power
+  cycle fixes and a reconnect does not; its rate now reads 0 instead of the last value.
+- **The server dying** closes the pipe, and the worker then disarms and closes the camera itself. A
+  Zelux killed while streaming can stay wedged (2026-12-20), so a hard kill of the panel should no
+  longer do that. Workers are outside the console's Ctrl+C group for the same reason.
+- **Searching** for cameras (`detect`) runs in a short-lived process with a time limit. Workers open
+  one at a time.
+
+Limits: a process stuck in a USB driver call may not be killable until the PC restarts, but it then
+costs only its own camera. Isolation does not cure a fault in the USB link or in a camera.
+
 ## 3b. IDS uEye / Thorlabs DCx driver specifics (`drivers/ids.py`), 2026-10
 
 Tokens `ids` and `dcc` (same driver; `ids:SERIAL` selects a unit, and an unqualified open with
@@ -310,7 +344,8 @@ New/changed:
   the session lock. `record_start` (409 unless idle): makedirs + `%f`-timestamped path first,
   create recorder, assign state, `set_sink` **last** (cleanup on any failure). `record_stop`
   (409 unless recording): `set_sink(None)` (barrier), state=encoding, spawn **non-daemon** encode
-- **Thorlabs SDK ownership (§3a).** The TSI SDK is a per-process singleton, so `drivers/tsi.py`
+- **Thorlabs SDK ownership.** (Since 2026-12-22 each Zelux has a process, and so an SDK, of its own:
+  §3a. What follows holds inside each of them, and for Zeluxes sharing a process.) The TSI SDK is a per-process singleton, so `drivers/tsi.py`
   owns exactly one `TLCameraSDK` for the process and every Zelux borrows a handle from it.
   `ZeluxCamera` used to build its own, which is the only reason the dock was ever limited to one
   Zelux — **that limit is gone; three CS165MU run in one panel, measured**. Load-bearing details:
@@ -392,6 +427,7 @@ New/changed:
 | Value out of range | clamped + snapped against fresh hardware ranges, applied value echoed |
 | ROI while recording/timelapsing | 409 with reason; UI toast; zoom stack untouched |
 | Camera fails to connect | session `ok=False` + reason; app and other cameras unaffected |
+| Zelux hangs, or its process ends | cut off within about 10 s: session `ok=False` + reason, recording saved, others unaffected; Connect starts it again (§3a) |
 | Unknown/paused camera token | `UnavailableCamera` stub; session `ok=False`; dashboard shows unavailable |
 | Frame with stale geometry | shape-checked against expected image size, skipped |
 | Producer thread won't join | region change aborted 503; geometry never touched with a live producer |

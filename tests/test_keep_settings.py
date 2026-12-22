@@ -20,7 +20,7 @@ pytest.importorskip("httpx")
 from fastapi.testclient import TestClient  # noqa: E402
 
 from camera_dock import presets, webapp  # noqa: E402
-from camera_dock.drivers import make_camera  # noqa: E402
+from camera_dock.drivers import make_camera, make_local  # noqa: E402
 from camera_dock.drivers.sim import SimCamera  # noqa: E402
 
 QPD = "ids-4103060615"            # the qpdview camera's session name; a sim stands in
@@ -213,14 +213,16 @@ def test_a_camera_that_does_not_ask_is_left_alone(restart):
     assert "restored_settings" not in again.info()
 
 
-def test_the_ids_driver_keeps_its_settings_and_the_zelux_does_not():
+def test_the_ids_driver_keeps_its_settings_and_the_zelux_does_not(monkeypatch):
+    monkeypatch.delenv("CAMERA_DOCK_ISOLATE", raising=False)
     # Built without hardware: neither constructor touches its SDK.
     assert make_camera("ids:4103060615").keeps_settings is True
     assert make_camera("dcc:4103060615").keeps_settings is True
     # The Zelux holds its ROI on the camera itself; its session is unchanged.
     zelux = make_camera("zelux:32943")
-    assert type(zelux).__name__ == "ZeluxCamera"
-    assert getattr(zelux, "keeps_settings", False) is False
+    assert type(zelux).__name__ == "IsolatedCamera"
+    assert type(make_local("zelux:32943")).__name__ == "ZeluxCamera"
+    assert zelux.keeps_settings is False
 
 
 @pytest.mark.parametrize("content", ["{not json", "[1, 2, 3]", ""])

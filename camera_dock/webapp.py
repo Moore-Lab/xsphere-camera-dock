@@ -331,10 +331,17 @@ class CameraSession:
         self._kept: Optional[dict] = None    # what the last-preset file holds
         self.restored: Optional[dict] = None  # what the last start() put back
 
+        # A camera in a process of its own can be given up while it streams
+        # (drivers/isolated.py): why, until _finish_lost_locked has tidied up.
+        self._lost = ""
+        if hasattr(camera, "on_lost"):
+            camera.on_lost = self._camera_lost
+
     # --- lifecycle ---------------------------------------------------------
     def start(self) -> None:
         """Connect + start streaming. Idempotent; never raises (ok/error)."""
         with self.lock:
+            self._finish_lost_locked()        # a recording it cut short comes first
             if self.ok:
                 return
             try:
@@ -484,8 +491,39 @@ class CameraSession:
         # Not `if not self.ok` — a session whose start() failed after connect()
         # succeeded is ok=False while the driver still holds the camera open.
         # Under a shared SDK that leaks the serial for the life of the process.
+        self._finish_lost_locked()
         if not self.ok and not getattr(self.camera, "is_connected", False):
             return
+        self._release_locked()
+
+    def _camera_lost(self, reason: str) -> None:
+        """The camera's process was given up (IsolatedCamera.on_lost).
+
+        Called on whichever thread noticed: the acquisition thread, or a request
+        that may hold ``self.lock``. So it only marks the camera unavailable,
+        which ends its streams, and leaves the rest to a thread of its own.
+        """
+        self._lost = reason
+        self.ok, self.error = False, reason
+        threading.Thread(target=self._finish_lost, name=f"lost-{self.name}",
+                         daemon=True).start()
+
+    def _finish_lost(self) -> None:
+        with self.lock:
+            self._finish_lost_locked()
+
+    def _finish_lost_locked(self) -> None:
+        """Stop the engine and save the recording of a camera that was given up."""
+        if not self._lost:
+            return
+        reason, self._lost = self._lost, ""
+        try:
+            self._release_locked()
+        except Exception as exc:
+            print(f"[{self.name}] after losing the camera: {exc}", flush=True)
+        self.ok, self.error = False, reason
+
+    def _release_locked(self) -> None:
         try:
             tl = self.timelapse
             if tl is not None:
@@ -503,7 +541,7 @@ class CameraSession:
                 rec = self.recorder
                 n = rec.captured if rec is not None else 0
                 path = self._begin_encode_locked()
-                print(f"[{self.name}] recording saved on shutdown ({n} frames): "
+                print(f"[{self.name}] recording saved as the camera closes ({n} frames): "
                       f"{os.path.basename(path or '?')}", flush=True)
             # engine.stop() returns False when the producer is still inside an
             # SDK call. Closing the camera under it is a segfault, and with a
@@ -636,6 +674,9 @@ class CameraSession:
              "acquisition_fps": round(self.engine.acquisition_fps, 1),
              "acquisition_errors": self.engine.error_count,
              "orientation": self.engine.orientation.as_dict()}
+        pid = getattr(self.camera, "worker_pid", None)
+        if pid:
+            d["process"] = pid                # the camera's own process
         if self.keeps_settings:
             # What the last start put back from the "last" preset (None: nothing).
             d["restored_settings"] = self.restored
@@ -996,13 +1037,17 @@ class CameraSession:
 
 def start_all(sessions: dict) -> None:
     """Connect + start every session. NEVER raises (per-session isolation)."""
+    # Only for Zeluxes driven in this process (CAMERA_DOCK_ISOLATE without them);
+    # one in a process of its own searches there, and the SDK never loads here.
     # Seed the Thorlabs handle table before anything opens: open_camera() fails
     # with "Serial number not found" unless discover_available_cameras() has run
     # on the shared SDK. Doing it here, with nothing open, is the only condition
-    # we have evidence for. No-ops when no Thorlabs camera is configured.
+    # we have evidence for.
     try:
-        from .drivers import tsi
-        tsi.discover(force=True)
+        if any(type(s.camera).__module__ == "camera_dock.drivers.zelux"
+               for s in list(sessions.values())):
+            from .drivers import tsi
+            tsi.discover(force=True)
     except Exception:
         pass
     for s in list(sessions.values()):
@@ -1913,9 +1958,8 @@ def main() -> None:
     parser.add_argument("cameras", nargs="+",
                         help="cameras to serve: a driver token, or token:SERIAL to "
                              "pick a specific unit (e.g. zelux, zelux:12345). "
-                             "Registered drivers: zelux. NOTE: the Thorlabs TSI SDK "
-                             "is a per-process singleton — serve each zelux in its "
-                             "own process on its own --port.")
+                             "Several Zeluxes are fine; name each serial. Each "
+                             "runs in a process of its own (drivers/isolated.py).")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()

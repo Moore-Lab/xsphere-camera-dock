@@ -106,7 +106,7 @@ They use the simulated camera, so no hardware is needed.
 
 | Path | What |
 |------|------|
-| `camera_dock/` | the dock: drivers (`drivers/zelux.py`, `drivers/tsi.py`, `drivers/ids.py`, `drivers/sim.py`), acquisition engine, recorder, web app and pages |
+| `camera_dock/` | the dock: drivers (`drivers/zelux.py`, `drivers/tsi.py`, `drivers/ids.py`, `drivers/sim.py`), acquisition engine, recorder, web app and pages. Each Zelux runs in a process of its own (`drivers/isolated.py`), so one that hangs does not stop the others |
 | `zelux-cs165mu` (submodule) | [Moore-Lab/zelux-cs165mu](https://github.com/Moore-Lab/zelux-cs165mu): the Zelux on its own, with a test GUI |
 | `basler-acA1440` (submodule) | [Moore-Lab/basler-acA1440](https://github.com/Moore-Lab/basler-acA1440): Basler acA1440-220um module |
 | `ids-ueye/` | IDS uEye / Thorlabs DCx (DCC1545M, ...) module |

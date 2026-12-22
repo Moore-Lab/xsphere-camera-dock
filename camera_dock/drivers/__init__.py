@@ -9,6 +9,11 @@ token must not take down the working cameras.
 
 Driver modules import lazily inside ``make_camera`` so a broken driver file can
 never poison ``import camera_dock``.
+
+A Zelux is handed out as an :class:`~camera_dock.drivers.isolated.IsolatedCamera`:
+its driver runs in a process of its own, so one that hangs cannot take the others
+or the server with it (isolated.py; ``CAMERA_DOCK_ISOLATE`` changes which drivers).
+``make_local`` builds the driver itself, in this process.
 """
 
 from __future__ import annotations
@@ -28,7 +33,22 @@ _PAUSED = {"basler", "hayear"}
 
 
 def make_camera(token: str) -> CameraDriver:
-    """Build a driver for ``token`` ("model" or "model:SERIAL"). Never raises."""
+    """Build a camera for ``token`` ("model" or "model:SERIAL"). Never raises."""
+    local = make_local(token)
+    if isinstance(local, UnavailableCamera):
+        return local
+    try:
+        from . import isolated
+        if str(token).partition(":")[0] in isolated.isolated_drivers():
+            return isolated.IsolatedCamera(
+                str(token), keeps_settings=bool(getattr(local, "keeps_settings", False)))
+    except Exception as exc:
+        return UnavailableCamera(token, f"camera process support failed to load: {exc}")
+    return local
+
+
+def make_local(token: str) -> CameraDriver:
+    """The driver itself, in this process (its constructor opens nothing). Never raises."""
     base, _, serial = str(token).partition(":")
     entry = _REGISTRY.get(base)
     if entry is None:
@@ -62,16 +82,23 @@ def detect() -> list:
     when adding a camera, never something to poll. Both enumerations already
     run while other cameras stream: TSI discovery is measured safe (tsi.py,
     fact 3), and every IDS connect enumerates (IDSCamera._pick_device) while
-    the rig's other uEye is streaming.
+    the rig's other uEye is streaming. With Zeluxes in processes of their own
+    the search runs in one too, so it cannot hang this one.
 
-    ``in_use`` is what the SDK can see: for a Zelux only cameras open in THIS
-    process (TSI cannot see other programs), for a uEye any process.
+    ``in_use`` is what can be seen from here: for a Zelux the cameras this server
+    holds (TSI cannot see other programs), for a uEye any process.
     """
     out = []
     try:
-        from . import tsi
-        open_here = tsi.open_serials()
-        for serial in tsi.discover(force=True):
+        from . import isolated
+        if "zelux" in isolated.isolated_drivers():
+            open_here = isolated.open_serials("zelux")
+            # A search may not list a camera another process has open.
+            serials = sorted(set(isolated.discover_zelux()) | open_here)
+        else:
+            from . import tsi
+            open_here, serials = tsi.open_serials(), tsi.discover(force=True)
+        for serial in serials:
             out.append({"token": f"zelux:{serial}", "driver": "zelux",
                         "serial": serial, "model": "Zelux", "in_use": serial in open_here})
     except Exception:
